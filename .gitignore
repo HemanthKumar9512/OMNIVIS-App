@@ -13,3 +13,7 @@ frontend/node_modules/
 
 # Build
 frontend/dist/
+
+# Secrets and local data
+.env
+*.db
