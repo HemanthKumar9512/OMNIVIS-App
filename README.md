@@ -9,9 +9,9 @@ Streams live camera frames over WebSockets to a FastAPI backend that runs object
 | Module | Model | Status |
 |---|---|---|
 | Object detection | YOLOv8 | ✅ working |
-| Multi-object tracking | ByteTrack | [✅ / 🚧] |
-| Pose estimation | MediaPipe | [✅ / 🚧] |
-| Depth estimation | MiDaS | [✅ / 🚧] |
+| Multi-object tracking | ByteTrack | [✅ working] |
+| Pose estimation | MediaPipe | [✅ working] |
+| Depth estimation | MiDaS | [✅ working] |
 
 ## Architecture
 ```
