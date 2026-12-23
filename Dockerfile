@@ -39,6 +39,8 @@ RUN pip install -r backend/requirements.txt
 COPY --chown=user backend/ backend/
 COPY --chown=user deploy/ deploy/
 COPY --from=ui --chown=user /ui/dist frontend/dist
+# The app writes its SQLite DB, uploads and reports under backend/.
+RUN chown user:user /home/user/app /home/user/app/backend
 
 USER user
 RUN python deploy/prefetch_models.py

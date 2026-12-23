@@ -54,6 +54,9 @@ RUN pip install --upgrade pip && pip install -r backend/requirements-lite.txt
 COPY --chown=user backend/ backend/
 COPY --from=models --chown=user /models/ backend/models/
 COPY --from=ui --chown=user /ui/dist frontend/dist
+# backend/ itself was created by root (requirements COPY above); the app writes its
+# SQLite DB, uploads and reports there, so hand the directories to the runtime user.
+RUN chown user:user /home/user/app /home/user/app/backend
 USER user
 WORKDIR /home/user/app/backend
 EXPOSE 10000

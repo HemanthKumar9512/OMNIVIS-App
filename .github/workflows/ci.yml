@@ -84,4 +84,4 @@ jobs:
         run: |
           echo "OOM killed: $(docker inspect -f '{{.State.OOMKilled}}' omnivis)"
           echo "Peak memory: $(cut -d/ -f1 mem.log | sort -h | tail -1)"
-          docker logs omnivis 2>&1 | tail -40
+          docker logs omnivis 2>&1 | tail -120
