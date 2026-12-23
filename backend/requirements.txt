@@ -12,10 +12,10 @@ pydantic>=2.5.0
 # ── Computer vision / ML ──────────────────
 opencv-contrib-python-headless>=4.8.0,<5
 numpy>=1.24.0,<2.0.0
-torch>=2.1.0
-torchvision>=0.16.0
+torch>=2.1.0,<2.9  # 2.9+ changed torch.hub/onnx defaults; CI tests 2.8.0
+torchvision>=0.16.0,<0.24
 ultralytics>=8.1.0
-timm>=0.9.0            # required by MiDaS
+timm>=0.9.0,<=1.0.26  # MiDaS (torch.hub) is tested with 1.0.26
 scikit-learn>=1.3.0
 
 # ── Database ──────────────────────────────

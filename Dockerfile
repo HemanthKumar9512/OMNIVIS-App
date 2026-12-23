@@ -32,7 +32,7 @@ WORKDIR /home/user/app
 
 # CPU-only PyTorch keeps the image ~2 GB smaller than the CUDA build.
 RUN pip install --upgrade pip \
- && pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+ && pip install torch==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
 COPY --chown=user backend/requirements.txt backend/requirements.txt
 RUN pip install -r backend/requirements.txt
 

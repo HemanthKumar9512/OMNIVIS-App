@@ -51,9 +51,9 @@ class DepthEstimator:
     def _load_model(self) -> None:
         import torch
         t0 = time.perf_counter()
-        self.model = torch.hub.load("intel-isl/MiDaS", self.model_type, trust_repo=True, verbose=False)
+        self.model = torch.hub.load("intel-isl/MiDaS", self.model_type, trust_repo=True, skip_validation=True, verbose=False)
         self.model.to(self.device).eval()
-        transforms = torch.hub.load("intel-isl/MiDaS", "transforms", trust_repo=True, verbose=False)
+        transforms = torch.hub.load("intel-isl/MiDaS", "transforms", trust_repo=True, skip_validation=True, verbose=False)
         if self.model_type in ("DPT_Large", "DPT_Hybrid"):
             self.transform = transforms.dpt_transform
         else:

@@ -6,6 +6,7 @@ Export OMNIVIS models to ONNX for the lightweight (torch-free) runtime.
 Produces yolov8n.onnx, yolov8n-seg.onnx, yolov8n-pose.onnx and midas_small.onnx.
 Needs torch + ultralytics + onnx (build-time only; the runtime needs onnxruntime).
 """
+import inspect
 import argparse
 import os
 import shutil
@@ -35,10 +36,13 @@ def export_midas(out: Path, size: int = 256) -> None:
     if target.exists():
         print("exists:", target)
         return
-    model = torch.hub.load("intel-isl/MiDaS", "MiDaS_small", trust_repo=True, verbose=False).eval()
+    model = torch.hub.load("intel-isl/MiDaS", "MiDaS_small", trust_repo=True, skip_validation=True, verbose=False).eval()
     dummy = torch.zeros(1, 3, size, size)
+    kwargs = {}
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        kwargs["dynamo"] = False  # torch>=2.9 defaults to the dynamo exporter (needs onnxscript)
     torch.onnx.export(model, dummy, str(target), opset_version=12,
-                      input_names=["image"], output_names=["depth"])
+                      input_names=["image"], output_names=["depth"], **kwargs)
     print("exported:", target)
 
 

@@ -20,8 +20,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2
     && rm -rf /var/lib/apt/lists/*
 ENV PIP_NO_CACHE_DIR=1 YOLO_CONFIG_DIR=/tmp/Ultralytics
 RUN pip install --upgrade pip \
- && pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple \
- && pip install "ultralytics>=8.1" "onnx>=1.15,<1.18" "onnxslim>=0.1.31" timm onnxruntime
+ && pip install torch==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple \
+ && pip install "ultralytics==8.4.37" "onnx>=1.15,<1.18" "onnxslim>=0.1.31" "timm==1.0.26" onnxruntime
 WORKDIR /src
 COPY backend/ backend/
 COPY deploy/ deploy/
