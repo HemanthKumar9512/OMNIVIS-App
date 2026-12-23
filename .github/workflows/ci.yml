@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main, deploy/render]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend:
+    name: Frontend (type-check + build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npx tsc --noEmit
+      - run: npm run build
+
+  backend:
+    name: Backend tests (PyTorch)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Install dependencies (CPU PyTorch)
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+          pip install -r requirements.txt pytest
+      - name: Run tests
+        run: python -m pytest -q
+
+  render-image:
+    name: Render image (512 MB / 0.1 CPU smoke test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build Dockerfile.lite
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.lite
+          load: true
+          tags: omnivis-lite:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Image size
+        run: docker image ls omnivis-lite:ci
+      - name: Start container with Render free-tier limits
+        run: |
+          docker run -d --name omnivis --memory=512m --memory-swap=512m --cpus=0.1 \
+            -p 10000:10000 omnivis-lite:ci
+          (while docker inspect omnivis >/dev/null 2>&1; do
+             docker stats --no-stream --format '{{.MemUsage}}' omnivis >> mem.log 2>/dev/null; sleep 1; done) &
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Smoke test
+        run: |
+          pip install websockets
+          python deploy/smoke_test.py --base http://localhost:10000 --frames 3 --startup-timeout 420
+      - name: Memory report
+        if: always()
+        run: |
+          echo "OOM killed: $(docker inspect -f '{{.State.OOMKilled}}' omnivis)"
+          echo "Peak memory: $(cut -d/ -f1 mem.log | sort -h | tail -1)"
+          docker logs omnivis 2>&1 | tail -40

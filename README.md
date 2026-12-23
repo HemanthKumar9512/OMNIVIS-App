@@ -1,5 +1,8 @@
 # 🔮 OMNIVIS — Omniscient Vision Intelligence System
 
+[![CI](https://github.com/HemanthKumar9512/OMNIVIS-App/actions/workflows/ci.yml/badge.svg)](https://github.com/HemanthKumar9512/OMNIVIS-App/actions/workflows/ci.yml)
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/HemanthKumar9512/OMNIVIS-App)
+
 Real-time, multi-module computer-vision platform. A FastAPI backend runs a shared
 model registry and a per-stream pipeline; a React dashboard streams webcam / video /
 image / RTSP / YouTube input and visualises every module live.
@@ -74,8 +77,8 @@ The repository includes a Render Blueprint (`render.yaml`) and a lightweight ima
 - **Hardening.** Stream URLs that point at private or internal addresses are refused,
   and uploads are capped at 50 MB.
 
-Deploy: push this repository to GitHub, then in the Render dashboard choose **New →
-Blueprint**, pick the repository, and click **Apply**. The first build takes about
+Deploy: click the **Deploy to Render** button at the top (or Render dashboard → **New →
+Blueprint** → pick this repository) and click **Apply**. The first build takes about
 10–15 minutes. Free services sleep after 15 minutes without traffic, and the first visit
 afterwards takes about a minute to wake. The SQLite database is reset whenever the
 service restarts.
@@ -98,6 +101,10 @@ The compose file requests an NVIDIA GPU. For CPU-only hosts, remove the backend'
 `deploy.resources` block.
 
 ## 🧪 Tests
+
+CI (`.github/workflows/ci.yml`) type-checks and builds the frontend and runs the backend
+tests. It also builds `Dockerfile.lite` and smoke-tests it under Render's free-tier limits
+(512 MB, 0.1 CPU) with `deploy/smoke_test.py`.
 
 ```bash
 cd backend && python -m pytest -q
