@@ -47,6 +47,8 @@ jobs:
           pip install torch==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
           pip install -r requirements.txt pytest
       - name: Run tests
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}  # torch.hub: authenticated GitHub API quota
         run: python -m pytest -q
 
   render-image:

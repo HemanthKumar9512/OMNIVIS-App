@@ -18,6 +18,26 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 
+def hub_load(repo: str, name: str, **kwargs):
+    """torch.hub.load without GitHub API calls.
+
+    MiDaS's hubconf itself calls torch.hub.load (for its EfficientNet backbone) with
+    validation on, which queries api.github.com and fails when the anonymous rate limit
+    is hit (common on shared CI/cloud IPs). Validation only guards against forked
+    refs, which do not apply to these pinned public repos, so turn it off for the call.
+    """
+    import torch
+    hub = torch.hub
+    original = getattr(hub, "_validate_not_a_forked_repo", None)
+    if original is not None:
+        hub._validate_not_a_forked_repo = lambda *a, **k: None
+    try:
+        return hub.load(repo, name, trust_repo=True, skip_validation=True, verbose=False, **kwargs)
+    finally:
+        if original is not None:
+            hub._validate_not_a_forked_repo = original
+
+
 class DepthEstimator:
     """MiDaS depth estimator. ``MiDaS_small`` on CPU, ``DPT_Hybrid`` on GPU by default."""
 
@@ -51,9 +71,9 @@ class DepthEstimator:
     def _load_model(self) -> None:
         import torch
         t0 = time.perf_counter()
-        self.model = torch.hub.load("intel-isl/MiDaS", self.model_type, trust_repo=True, skip_validation=True, verbose=False)
+        self.model = hub_load("intel-isl/MiDaS", self.model_type)
         self.model.to(self.device).eval()
-        transforms = torch.hub.load("intel-isl/MiDaS", "transforms", trust_repo=True, skip_validation=True, verbose=False)
+        transforms = hub_load("intel-isl/MiDaS", "transforms")
         if self.model_type in ("DPT_Large", "DPT_Hybrid"):
             self.transform = transforms.dpt_transform
         else:

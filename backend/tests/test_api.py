@@ -52,6 +52,7 @@ def test_infer_endpoint(client, bus_jpeg):
     classes = [d["class_name"] for d in body["detection"]["detections"]]
     assert classes.count("person") >= 3 and "bus" in classes
     assert any("polygon" in d for d in body["detection"]["detections"])
+    assert "depth" in body, client.get("/api/modules").json()["modules"]["depth"]
     assert body["depth"]["image"]
 
 

@@ -36,7 +36,8 @@ def export_midas(out: Path, size: int = 256) -> None:
     if target.exists():
         print("exists:", target)
         return
-    model = torch.hub.load("intel-isl/MiDaS", "MiDaS_small", trust_repo=True, skip_validation=True, verbose=False).eval()
+    from modules.depth import hub_load
+    model = hub_load("intel-isl/MiDaS", "MiDaS_small").eval()
     dummy = torch.zeros(1, 3, size, size)
     kwargs = {}
     if "dynamo" in inspect.signature(torch.onnx.export).parameters:
