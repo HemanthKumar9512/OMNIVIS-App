@@ -7,6 +7,7 @@ import { useTranslation } from 'react-i18next'
 import i18n from './i18n'
 import { Language, useOmnivisStore } from './store/omnivis.store'
 import { stream } from './lib/stream'
+import { apiFetch, apiUrl } from './lib/api'
 import { CanvasPanel, panelCanvases } from './components/CanvasPanel'
 import { LeftSidebar, RightSidebar } from './components/Sidebar'
 import { DetectionStrip } from './components/DetectionStrip'
@@ -75,7 +76,7 @@ const App: React.FC = () => {
     if (!isConnected) return
     const poll = async () => {
       try {
-        const r = await fetch('/api/modules')
+        const r = await apiFetch('/api/modules')
         if (!r.ok) return
         const st = await r.json()
         const prev = useOmnivisStore.getState().serverInfo
@@ -95,7 +96,7 @@ const App: React.FC = () => {
 
   const downloadReport = () => {
     if (!sessionId) return
-    window.open(`/api/session/${sessionId}/report`, '_blank')
+    window.open(apiUrl(`/api/session/${sessionId}/report`), '_blank')
   }
 
   return (

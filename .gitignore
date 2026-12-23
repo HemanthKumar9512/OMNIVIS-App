@@ -23,3 +23,9 @@ backend/tests/test.db
 
 # Build output (built inside Docker / by `npm run build`)
 frontend/dist/
+
+# IDE / misc (from remote main)
+.vscode/
+*.pyo
+.env
+*.db

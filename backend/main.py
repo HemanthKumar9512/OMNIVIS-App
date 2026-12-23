@@ -79,6 +79,10 @@ from api.routes import router  # noqa: E402  (imports registry from this module 
 
 app.include_router(router, prefix="/api")
 
+from api.streams import router as stream_router  # noqa: E402
+
+app.include_router(stream_router)
+
 
 def _json_default(o: Any):
     if isinstance(o, np.generic):
@@ -373,7 +377,7 @@ if (FRONTEND_DIST / "index.html").exists() and os.getenv("OMNIVIS_SERVE_FRONTEND
 
     @app.get("/{path:path}", include_in_schema=False)
     async def spa(path: str):
-        if path.startswith(("api/", "ws/")):
+        if path.startswith(("api/", "ws/", "stream/")):
             from fastapi import HTTPException
             raise HTTPException(status_code=404, detail="Not found")
         file = (FRONTEND_DIST / path).resolve()

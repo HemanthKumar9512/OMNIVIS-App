@@ -20,6 +20,7 @@ image / RTSP / YouTube input and visualises every module live.
 | Pose & gait | YOLOv8-pose → joint angles, posture (standing/sitting/walking/running/fallen), cadence, knee symmetry |
 | Scene graph | Directed spatial/semantic relations (riding, holding, inside, in front of, …) |
 | Anomaly detection | Time-based rules (crowd, loitering, abandoned object, fall, wrong way, stopped vehicle, pedestrian risk, sudden motion, lighting change) + z-score / IsolationForest / One-Class SVM ensemble |
+| Scan image analysis *(experimental)* | Image-statistics analyzer for X-ray / MRI / CT / ultrasound images — reports measured features only, **not a diagnosis** |
 
 Platform: session recording to SQL (SQLite or PostgreSQL), PDF session reports, JWT /
 API-key / OAuth auth, Prometheus metrics, camera calibration, Celery batch jobs,
@@ -63,6 +64,36 @@ background at startup.
    immediately; a still image is re-processed automatically.
 5. Use the header to download the **PDF session report** or record a panel to WebM.
 
+## ⚡ Performance (measured)
+
+Sample image (bus.jpg), one CPU thread, ONNX runtime at 320 px:
+
+| Modules | Time per frame | Notes |
+|---|---|---|
+| Default (detection, tracking, faces, flow, scene graph, anomaly) | 60–95 ms | ≈ 1 FPS on Render's 0.1 CPU |
+| All modules (+ segmentation, depth, 3D, pose) | 120–310 ms | depth runs every 6th frame |
+
+Peak memory with every module on: **326 MB** (Render free limit: 512 MB).
+
+## 🩻 Scan image analysis (experimental)
+
+Pick **Scan Image Analysis** as a panel view (or `POST /api/medical/analyze`) and upload
+a scan image. The analyzer (`modules/medical.py`) measures intensity, edge density,
+texture, symmetry and bright/dark regions with fixed thresholds.
+`modules/scan_analysis.py` reports those as neutral, numbered observations on an
+annotated image. It is **not a medical device**, has not been clinically validated, and
+never states or rules out a condition.
+
+## 🧠 Training scripts
+
+`backend/train_face_model.py`, `train_medical_model.py`, `evaluate_models.py` and
+`download_datasets.py` train and evaluate custom models
+(`pip install -r requirements.txt -r requirements-training.txt`).
+`backend/datasets/synthetic` holds procedurally generated images that only exercise
+the training pipeline. Models trained on them, such as `models/emotion_model.pth`, are not
+accurate on real photos, so the live app does not show their predictions. Train on a real
+dataset (e.g. FER2013 via `download_datasets.py`) before wiring a model in.
+
 ## 🌍 Free cloud deployment (Render)
 
 The repository includes a Render Blueprint (`render.yaml`) and a lightweight image,
@@ -88,6 +119,10 @@ Test the free-tier limits locally:
 docker build -f Dockerfile.lite -t omnivis-lite .
 docker run --rm -p 10000:10000 --memory=512m --cpus=0.1 omnivis-lite
 ```
+
+An alternative free setup, with the backend on Google Colab (GPU, via ngrok) and the
+frontend on Vercel, is described in [DEPLOYMENT.md](DEPLOYMENT.md). The frontend reads
+`VITE_BACKEND_URL` for this split layout.
 
 The full PyTorch image (`Dockerfile`, port 7860) is for machines with at least 2 GB RAM
 (a VM, Hugging Face Spaces, or Oracle Cloud's free ARM instance).
@@ -149,6 +184,8 @@ Frontend layout: `lib/stream.ts` (WebSocket client), `lib/draw.ts` (canvas overl
 | POST | `/api/auth/register` · `login` · `refresh` · `oauth` · GET `me` · POST `api-key` | Auth |
 | POST | `/api/calibrate` | Chessboard camera calibration |
 | GET | `/api/metrics/live` | Prometheus metrics |
+| POST | `/api/medical/analyze` · `/api/medical/analyze-base64` | Scan image analysis (experimental, non-diagnostic) |
+| GET/POST | `/stream/video` · `/stream/create` · `/stream/managed/{id}` · `/stream/list` | MJPEG streams with server-side overlay |
 | WS | `/ws/stream` | Frames in, results out (`frame`, `config`, `start`, `source`, `reset`, `ping`) |
 | WS | `/ws/metrics` | System metrics every second |
 

@@ -8,8 +8,9 @@ import toast from 'react-hot-toast'
 import {
   AnomalyAlert, FrameState, ModuleName, ModuleStatus, PointCloud, Severity, useOmnivisStore,
 } from '../store/omnivis.store'
+import { WS_BASE } from './api'
 
-const WS_URL = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/stream`
+const WS_URL = `${WS_BASE}/ws/stream`
 const INFLIGHT_TIMEOUT_MS = 6000
 
 function loadImage(src: string): Promise<HTMLImageElement> {

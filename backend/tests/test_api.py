@@ -105,3 +105,63 @@ def test_websocket_stream_and_report(client, bus_jpeg):
     assert summary["frame_count"] >= 1
     pdf = client.get(f"/api/session/{sid}/report")
     assert pdf.status_code == 200 and pdf.content[:4] == b"%PDF"
+
+
+# ── Scan image analysis (ported from the medical-scan feature) ──
+def _synthetic_xray() -> bytes:
+    import numpy as np
+    rng = np.random.default_rng(0)
+    img = np.full((256, 256), 40, np.uint8)
+    cv2.ellipse(img, (85, 128), (45, 90), 0, 0, 360, 170, -1)   # "lungs"
+    cv2.ellipse(img, (171, 128), (45, 90), 0, 0, 360, 170, -1)
+    cv2.circle(img, (95, 100), 14, 250, -1)                      # bright blob
+    img = cv2.add(img, rng.integers(0, 25, img.shape, dtype=np.uint8))
+    return cv2.imencode(".png", img)[1].tobytes()
+
+
+BANNED = ("urgent", "tumor", "cancer", "pneumonia", "normal limits", "diagnos", "lesion", "mass")
+
+
+def test_medical_analyze_is_neutral(client):
+    r = client.post("/api/medical/analyze", files={"file": ("scan.png", _synthetic_xray(), "image/png")},
+                    data={"scan_type": "x-ray"})
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["estimated_modality"] == "x-ray" and d["modality_source"] == "selected"
+    assert "not a medical device" in d["disclaimer"]
+    assert d["annotated_image"] and 0.0 <= d["feature_score"] <= 1.0
+    text = " ".join([d["summary"]] + [o["label"] + " " + o["measurement"] for o in d["observations"] + d["quality"]]).lower()
+    assert not any(word in text for word in BANNED), text
+
+
+def test_medical_analyze_base64_and_validation(client):
+    b64 = base64.b64encode(_synthetic_xray()).decode()
+    r = client.post("/api/medical/analyze-base64", json={"image": "data:image/png;base64," + b64})
+    assert r.status_code == 200 and r.json()["modality_source"].startswith("estimated")
+    assert client.post("/api/medical/analyze-base64", json={"image": b64, "scan_type": "pet"}).status_code == 400
+    bad = client.post("/api/medical/analyze", files={"file": ("x.png", b"not an image", "image/png")})
+    assert bad.status_code == 400
+
+
+# ── MJPEG streaming endpoints ──
+def test_stream_endpoints_guard_and_list(client, monkeypatch):
+    monkeypatch.setenv("OMNIVIS_ALLOW_PRIVATE_URLS", "0")
+    r = client.get("/stream/video", params={"source": "0", "source_type": "webcam"})
+    assert r.status_code == 403
+    r = client.post("/stream/create", params={"source": "rtsp://127.0.0.1/cam", "source_type": "rtsp"})
+    assert r.status_code == 400
+    assert client.get("/stream/list").json() == {"streams": []}
+    assert client.get("/stream/nope/info").status_code == 404
+
+
+def test_stream_manager_list_does_not_deadlock():
+    import threading
+    from modules.streaming import StreamConfig, StreamSource, stream_manager
+    sid = stream_manager.create_stream(StreamConfig(source_type=StreamSource.VIDEO_FILE, source="missing.mp4"))
+    out = {}
+    t = threading.Thread(target=lambda: out.setdefault("streams", stream_manager.list_streams()), daemon=True)
+    t.start()
+    t.join(timeout=5)
+    assert not t.is_alive(), "list_streams() deadlocked"
+    assert out["streams"][0]["stream_id"] == sid
+    assert stream_manager.stop_stream(sid) and stream_manager.list_streams() == []

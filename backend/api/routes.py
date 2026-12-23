@@ -190,6 +190,12 @@ async def upload_media(file: UploadFile = File(...), user: Optional[User] = Depe
     return out
 
 
+@router.post("/upload/simple", tags=["inference"])
+async def upload_media_simple(file: UploadFile = File(...), db: AsyncSession = Depends(get_db)):
+    """Anonymous upload (kept for older clients); same validation as /upload."""
+    return await upload_media(file=file, user=None, db=db)
+
+
 @router.get("/upload/{file_id}", tags=["inference"])
 async def get_uploaded_file(file_id: str):
     try:
@@ -202,6 +208,48 @@ async def get_uploaded_file(file_id: str):
 
 
 # ── Sessions & reports ───────────────────────────────────────
+# ── Scan image analysis (experimental, non-diagnostic) ───────
+MEDICAL_MAX_MB = 20
+
+
+async def _run_scan_analysis(content: bytes, scan_type: str):
+    from main import executor
+    from modules.scan_analysis import MODALITIES, analyze_scan, decode_upload
+    if scan_type not in MODALITIES:
+        raise HTTPException(status_code=400, detail=f"scan_type must be one of {sorted(MODALITIES)}")
+    if len(content) > MEDICAL_MAX_MB * 1024 * 1024:
+        raise HTTPException(status_code=413, detail=f"Image exceeds {MEDICAL_MAX_MB} MB")
+    image = decode_upload(content)
+    if image is None:
+        raise HTTPException(status_code=400, detail="Could not decode image (use PNG or JPEG)")
+    return await asyncio.get_running_loop().run_in_executor(executor, analyze_scan, image, scan_type)
+
+
+@router.post("/medical/analyze", tags=["medical"])
+async def analyze_medical_scan(file: UploadFile = File(...), scan_type: str = Form("auto")):
+    """Measure image statistics of a scan image. Experimental, not a diagnosis."""
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Empty file")
+    return await _run_scan_analysis(content, scan_type)
+
+
+@router.post("/medical/analyze-base64", tags=["medical"])
+async def analyze_medical_scan_base64(req: dict):
+    """Same as /medical/analyze with a base64 (or data URL) image: {"image": ..., "scan_type": "auto"}."""
+    import base64
+    data = str(req.get("image") or "")
+    if "," in data[:64]:
+        data = data.split(",", 1)[1]
+    try:
+        content = base64.b64decode(data, validate=False)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid base64 image")
+    if not content:
+        raise HTTPException(status_code=400, detail="Missing image")
+    return await _run_scan_analysis(content, str(req.get("scan_type") or "auto"))
+
+
 @router.get("/sessions", response_model=List[SessionOut], tags=["sessions"])
 async def list_sessions(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
                         limit: int = Query(default=20, le=100), offset: int = 0):

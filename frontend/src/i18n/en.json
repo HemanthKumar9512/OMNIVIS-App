@@ -95,7 +95,8 @@
     "face": "Face Detection",
     "gait": "Pose & Gait",
     "3d": "3D Point Cloud",
-    "scene_graph": "Scene Graph"
+    "scene_graph": "Scene Graph",
+    "medical": "Scan Image Analysis"
   },
   "panel": {
     "waiting": "Start a source to begin",
@@ -111,5 +112,25 @@
   "strip": {
     "detections": "Detections",
     "none": "No detections"
+  },
+  "medical": {
+    "disclaimer": "Experimental image analysis for demonstration only. It measures pixel statistics, is not a medical device, and cannot detect or rule out any condition. Always consult a qualified clinician.",
+    "modality": "Scan type",
+    "modalityResult": "Scan type",
+    "drop": "Drop an X-ray, MRI, CT or ultrasound image, or click to upload",
+    "analyzing": "Analyzing image…",
+    "failed": "Analysis failed",
+    "imageOnly": "Please choose an image file (PNG/JPG)",
+    "featureScore": "Unusual image features",
+    "observations": "Measured image features",
+    "quality": "Image quality",
+    "mod": {
+      "auto": "Auto-detect",
+      "x-ray": "X-ray",
+      "mri": "MRI",
+      "ct_scan": "CT scan",
+      "ultrasound": "Ultrasound",
+      "unknown": "Unknown"
+    }
   }
 }

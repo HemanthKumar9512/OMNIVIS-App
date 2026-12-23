@@ -1,0 +1,14 @@
+# OMNIVIS — dependencies for the training / evaluation / dataset scripts
+# (train_face_model.py, train_medical_model.py, evaluate_models.py, download_datasets.py).
+# Not needed to run the app. Install on top of requirements.txt:
+#   pip install -r requirements.txt -r requirements-training.txt
+tqdm>=4.66.0
+pandas>=2.1.0
+matplotlib>=3.8.0
+xgboost>=2.0.0
+requests>=2.31.0
+kaggle>=1.6.0            # dataset downloads (needs a Kaggle API token)
+# Optional
+# mediapipe>=0.10.9      # used by evaluate_models.py when available
+# pydicom>=2.4.0         # DICOM input
+# SimpleITK>=2.3.0       # NIfTI/medical volumes

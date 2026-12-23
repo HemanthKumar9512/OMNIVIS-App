@@ -87,7 +87,7 @@ export type ModuleName =
   | 'tracking' | 'scene_graph' | 'trajectory' | 'anomaly' | 'gait'
 
 export type CanvasPanelType =
-  | 'detection' | 'segmentation' | 'tracking' | 'depth' | 'flow' | 'face' | 'gait' | '3d' | 'scene_graph'
+  | 'detection' | 'segmentation' | 'tracking' | 'depth' | 'flow' | 'face' | 'gait' | '3d' | 'scene_graph' | 'medical'
 
 export interface PanelConfig { type: CanvasPanelType; isFullscreen: boolean; showLabels: boolean }
 

@@ -11,18 +11,21 @@ import {
 } from '../lib/draw'
 import { PointCloud3D } from './PointCloud3D'
 import { SceneGraphView } from './SceneGraphView'
+import { MedicalScanPanel } from './MedicalScanPanel'
 
-export const PANEL_TYPES: CanvasPanelType[] = ['detection', 'segmentation', 'tracking', 'depth', 'flow', 'face', 'gait', '3d', 'scene_graph']
+export const PANEL_TYPES: CanvasPanelType[] = ['detection', 'segmentation', 'tracking', 'depth', 'flow', 'face', 'gait', '3d', 'scene_graph', 'medical']
 const PANEL_ICON: Record<CanvasPanelType, string> = {
   detection: '🎯', segmentation: '🧩', tracking: '📍', depth: '🏔️', flow: '🌊', face: '👤', gait: '🚶', '3d': '🧊', scene_graph: '🕸️',
+  medical: '🩻',
 }
-export const PANEL_MODULE: Record<CanvasPanelType, ModuleName> = {
+/** Pipeline module behind each panel (null: standalone tool, e.g. scan analysis). */
+export const PANEL_MODULE: Record<CanvasPanelType, ModuleName | null> = {
   detection: 'detection', segmentation: 'segmentation', tracking: 'tracking', depth: 'depth', flow: 'optical_flow',
-  face: 'face', gait: 'gait', '3d': 'reconstruction', scene_graph: 'scene_graph',
+  face: 'face', gait: 'gait', '3d': 'reconstruction', scene_graph: 'scene_graph', medical: null,
 }
 const ACCENT: Record<CanvasPanelType, string> = {
   detection: '#10b981', segmentation: '#22c55e', tracking: '#f59e0b', depth: '#06b6d4', flow: '#ec4899',
-  face: '#8b5cf6', gait: '#eab308', '3d': '#3b82f6', scene_graph: '#6366f1',
+  face: '#8b5cf6', gait: '#eab308', '3d': '#3b82f6', scene_graph: '#6366f1', medical: '#14b8a6',
 }
 
 /** Canvas elements by panel index (used by the recorder). */
@@ -46,8 +49,8 @@ export const CanvasPanel: React.FC<{ panelIndex: number }> = ({ panelIndex }) =>
 
   const type = panel.type
   const module = PANEL_MODULE[type]
-  const enabled = modules[module] && (type !== 'tracking' || modules.detection)
-  const isCanvas = type !== '3d' && type !== 'scene_graph'
+  const enabled = module === null || (modules[module] && (type !== 'tracking' || modules.detection))
+  const isCanvas = type !== '3d' && type !== 'scene_graph' && type !== 'medical'
 
   useEffect(() => {
     panelCanvases[panelIndex] = isCanvas ? canvasRef.current : null
@@ -171,8 +174,8 @@ export const CanvasPanel: React.FC<{ panelIndex: number }> = ({ panelIndex }) =>
 
   const loading = (type === 'detection' || type === 'segmentation') && frame.loadingModel
     ? frame.loadingModel : (type === 'gait' && enabled && frame.poseLoading) ? 'yolov8n-pose'
-      : status[module]?.state === 'loading' ? status[module].detail : null
-  const moduleError = status[module]?.state === 'error' ? status[module].detail : null
+      : module && status[module]?.state === 'loading' ? status[module].detail : null
+  const moduleError = module && status[module]?.state === 'error' ? status[module].detail : null
 
   return (
     <div data-panel={panelIndex} className={`canvas-panel ${panel.isFullscreen ? 'fullscreen' : ''} flex flex-col min-h-0`}>
@@ -192,7 +195,7 @@ export const CanvasPanel: React.FC<{ panelIndex: number }> = ({ panelIndex }) =>
                   className={`flex w-full items-center gap-2 text-left px-3 py-1.5 text-xs rounded-lg transition-colors
                     ${type === pt ? 'bg-omni-500/25 text-omni-200' : 'hover:bg-white/5 text-white/65 hover:text-white'}`}>
                   <span>{PANEL_ICON[pt]}</span>{t(`panels.${pt}`)}
-                  {!modules[PANEL_MODULE[pt]] && <span className="ml-auto text-[9px] text-white/30">off</span>}
+                  {PANEL_MODULE[pt] && !modules[PANEL_MODULE[pt]!] && <span className="ml-auto text-[9px] text-white/30">off</span>}
                 </button>
               ))}
             </div>
@@ -218,6 +221,7 @@ export const CanvasPanel: React.FC<{ panelIndex: number }> = ({ panelIndex }) =>
       <div className="flex-1 relative flex items-center justify-center bg-black/50 min-h-0 overflow-hidden">
         {type === '3d' ? <PointCloud3D />
           : type === 'scene_graph' ? <div className="absolute inset-0 p-2"><SceneGraphView /></div>
+          : type === 'medical' ? <div className="absolute inset-0 overflow-y-auto p-3"><MedicalScanPanel /></div>
             : frame.image ? <canvas ref={canvasRef} className="max-w-full max-h-full object-contain" />
               : (
                 <div className="flex flex-col items-center gap-3 text-white/30">
@@ -226,7 +230,7 @@ export const CanvasPanel: React.FC<{ panelIndex: number }> = ({ panelIndex }) =>
                 </div>
               )}
 
-        {!enabled && (frame.image || !isCanvas) && (
+        {!enabled && module && (frame.image || !isCanvas) && (
           <div className="absolute inset-0 flex items-center justify-center bg-black/55 backdrop-blur-[2px]">
             <div className="text-center">
               <div className="text-xs text-white/60 mb-2">{t('panel.disabled')}: {t(`modules.${module}`)}</div>

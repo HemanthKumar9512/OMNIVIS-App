@@ -17,3 +17,4 @@ backend/models
 backend/*.pt
 backend/.env
 backend/tests
+backend/datasets
