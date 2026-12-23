@@ -1,203 +1,131 @@
 """
 OMNIVIS — Optical Flow & Motion Intelligence
-RAFT deep optical flow + Farneback classical fallback + motion segmentation.
+Dense DIS optical flow on a downscaled frame (fast on CPU), Farneback fallback, RAFT on GPU.
 """
+import logging
+import os
+import time
+from typing import Any, Dict, Optional
+
 import cv2
 import numpy as np
-import time
-import logging
-from typing import Dict, Any, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
 
 class OpticalFlowEngine:
-    """Dense optical flow with RAFT and Farneback fallback."""
+    """Per-stream dense optical flow. Keep one instance per video stream (it is stateful)."""
 
-    def __init__(self, method: str = "auto", device: str = "auto"):
-        self.method = method
+    def __init__(self, method: str = "auto", work_width: int = 320, raft_model=None, device: str = "cpu"):
+        self.work_width = work_width
+        self.prev_gray: Optional[np.ndarray] = None
+        self.prev_rgb: Optional[np.ndarray] = None
+        self.raft_model = raft_model
         self.device = device
-        self.raft_model = None
-        self.prev_gray = None
-        self.prev_frame = None
-        self.bg_subtractor_mog = cv2.createBackgroundSubtractorMOG2(
-            history=500, varThreshold=16, detectShadows=True
-        )
-        self.bg_subtractor_knn = cv2.createBackgroundSubtractorKNN(
-            history=500, dist2Threshold=400.0, detectShadows=True
-        )
-        self.bg_method = "mog2"
-        self.loaded = False
-        self._load_model()
+        if method == "auto":
+            method = "raft" if raft_model is not None else "dis"
+        self.method = method
+        self._dis = None
+        if method == "dis":
+            try:
+                self._dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST)
+            except Exception:
+                self.method = "farneback"
 
-    def _load_model(self):
-        """Try to load RAFT model."""
-        if self.method == "farneback":
-            self.loaded = True
-            return
-
+    @staticmethod
+    def load_raft():
+        """Load RAFT-small on CUDA. Returns (model, device) or (None, 'cpu')."""
+        from modules.onnx_runtime import torch_available
+        if os.getenv("OMNIVIS_DISABLE_RAFT") or not torch_available():
+            return None, "cpu"
         try:
             import torch
-            from torchvision.models.optical_flow import raft_large, Raft_Large_Weights
+            if not torch.cuda.is_available():
+                return None, "cpu"
+            from torchvision.models.optical_flow import raft_small, Raft_Small_Weights
+            model = raft_small(weights=Raft_Small_Weights.DEFAULT).to("cuda").eval()
+            logger.info("RAFT-small optical flow loaded on CUDA")
+            return model, "cuda"
+        except Exception as exc:
+            logger.info("RAFT unavailable (%s) — using DIS optical flow", exc)
+            return None, "cpu"
 
-            if self.device == "auto":
-                self.device = "cuda" if torch.cuda.is_available() else "cpu"
+    def reset(self) -> None:
+        self.prev_gray = None
+        self.prev_rgb = None
 
-            self.raft_model = raft_large(weights=Raft_Large_Weights.DEFAULT)
-            self.raft_model.to(self.device)
-            self.raft_model.eval()
-            self.method = "raft"
-            self.loaded = True
-            logger.info(f"RAFT optical flow loaded on {self.device}")
-        except Exception as e:
-            logger.warning(f"RAFT not available: {e}. Using Farneback.")
-            self.method = "farneback"
-            self.loaded = True
-
-    def compute_flow(self, frame: np.ndarray) -> Dict[str, Any]:
-        """Compute dense optical flow between consecutive frames."""
+    def compute_flow(self, frame: np.ndarray) -> Optional[Dict[str, Any]]:
+        """Compute flow against the previous frame. Returns None for the very first frame."""
         start = time.perf_counter()
+        h, w = frame.shape[:2]
+        scale = self.work_width / float(w)
+        small = cv2.resize(frame, (self.work_width, max(8, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
 
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-
-        if self.prev_gray is None:
-            self.prev_gray = gray
-            self.prev_frame = frame
-            h, w = frame.shape[:2]
-            return {
-                "flow": np.zeros((h, w, 2), dtype=np.float32),
-                "visualization": np.zeros((h, w, 3), dtype=np.uint8),
-                "magnitude": np.zeros((h, w), dtype=np.float32),
-                "motion_mask": np.zeros((h, w), dtype=np.uint8),
-                "inference_ms": 0,
-                "method": self.method,
-            }
+        if self.prev_gray is None or self.prev_gray.shape != gray.shape:
+            self.prev_gray, self.prev_rgb = gray, small
+            return None
 
         if self.method == "raft" and self.raft_model is not None:
             try:
-                flow = self._compute_raft(self.prev_frame, frame)
-            except Exception:
+                flow = self._compute_raft(self.prev_rgb, small)
+            except Exception as exc:
+                logger.warning("RAFT failed (%s), falling back to Farneback", exc)
+                self.method = "farneback"
                 flow = self._compute_farneback(self.prev_gray, gray)
+        elif self.method == "dis" and self._dis is not None:
+            flow = self._dis.calc(self.prev_gray, gray, None)
         else:
             flow = self._compute_farneback(self.prev_gray, gray)
 
-        # Compute magnitude and angle
-        mag, ang = cv2.cartToPolar(flow[..., 0], flow[..., 1])
+        self.prev_gray, self.prev_rgb = gray, small
 
-        # HSV visualization
-        hsv = np.zeros((*frame.shape[:2], 3), dtype=np.uint8)
-        hsv[..., 0] = ang * 180 / np.pi / 2  # Hue = direction
-        hsv[..., 1] = 255  # Saturation = full
-        hsv[..., 2] = cv2.normalize(mag, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
-        flow_viz = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+        # Express magnitudes in full-resolution pixels/frame.
+        flow_full = flow / scale
+        mag, ang = cv2.cartToPolar(flow_full[..., 0], flow_full[..., 1])
 
-        # Motion segmentation via K-means
-        motion_mask = self._segment_motion(mag)
+        hsv = np.zeros((*gray.shape, 3), dtype=np.uint8)
+        hsv[..., 0] = (ang * 90 / np.pi).astype(np.uint8)  # hue = direction (OpenCV hue is 0..180)
+        hsv[..., 1] = 255
+        # Fixed scale (0..12 px/frame) so brightness is comparable between frames.
+        hsv[..., 2] = np.clip(mag * (255.0 / 12.0), 0, 255).astype(np.uint8)
+        viz = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
 
-        # Background subtraction
-        bg_mask = self._background_subtract(frame)
-
-        self.prev_gray = gray
-        self.prev_frame = frame
-
-        inference_ms = (time.perf_counter() - start) * 1000
-
+        moving = mag > 1.0
         return {
-            "flow": flow,
-            "visualization": flow_viz,
-            "magnitude": mag,
-            "angle": ang,
-            "motion_mask": motion_mask,
-            "bg_mask": bg_mask,
-            "mean_magnitude": float(np.mean(mag)),
-            "max_magnitude": float(np.max(mag)),
-            "inference_ms": inference_ms,
-            "method": self.method,
+            "flow": flow_full,
+            "visualization": viz,
+            "mean_magnitude": float(mag.mean()),
+            "max_magnitude": float(np.percentile(mag, 99.5)),
+            "moving_fraction": float(moving.mean()),
+            "dominant_direction_deg": float(np.degrees(np.arctan2(flow_full[..., 1][moving].mean(),
+                                                                   flow_full[..., 0][moving].mean())))
+            if moving.any() else None,
+            "inference_ms": round((time.perf_counter() - start) * 1000, 1),
+            "method": {"raft": "RAFT", "dis": "DIS"}.get(self.method, "Farneback"),
         }
 
-    def _compute_raft(self, prev_frame: np.ndarray, frame: np.ndarray) -> np.ndarray:
-        """Compute flow using RAFT."""
+    @staticmethod
+    def _compute_farneback(prev_gray: np.ndarray, gray: np.ndarray) -> np.ndarray:
+        return cv2.calcOpticalFlowFarneback(
+            prev_gray, gray, None, pyr_scale=0.5, levels=3, winsize=15,
+            iterations=3, poly_n=5, poly_sigma=1.2, flags=0,
+        )
+
+    def _compute_raft(self, prev_bgr: np.ndarray, curr_bgr: np.ndarray) -> np.ndarray:
         import torch
-        import torchvision.transforms.functional as F
+        h, w = prev_bgr.shape[:2]
+        nh, nw = (h // 8) * 8, (w // 8) * 8
 
-        prev_rgb = cv2.cvtColor(prev_frame, cv2.COLOR_BGR2RGB)
-        curr_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-
-        # Resize to multiple of 8
-        h, w = prev_rgb.shape[:2]
-        new_h = (h // 8) * 8
-        new_w = (w // 8) * 8
-        prev_rgb = cv2.resize(prev_rgb, (new_w, new_h))
-        curr_rgb = cv2.resize(curr_rgb, (new_w, new_h))
-
-        prev_tensor = F.to_tensor(prev_rgb).unsqueeze(0).to(self.device)
-        curr_tensor = F.to_tensor(curr_rgb).unsqueeze(0).to(self.device)
+        def to_tensor(img):
+            rgb = cv2.cvtColor(cv2.resize(img, (nw, nh)), cv2.COLOR_BGR2RGB)
+            t = torch.from_numpy(rgb).permute(2, 0, 1).float().unsqueeze(0) / 255.0
+            return (t * 2 - 1).to(self.device)
 
         with torch.no_grad():
-            flow_predictions = self.raft_model(prev_tensor, curr_tensor)
-            flow = flow_predictions[-1][0].permute(1, 2, 0).cpu().numpy()
-
-        # Resize back
+            flow = self.raft_model(to_tensor(prev_bgr), to_tensor(curr_bgr))[-1][0]
+        flow = flow.permute(1, 2, 0).cpu().numpy()
         flow = cv2.resize(flow, (w, h))
-        flow[..., 0] *= w / new_w
-        flow[..., 1] *= h / new_h
-
+        flow[..., 0] *= w / nw
+        flow[..., 1] *= h / nh
         return flow
-
-    def _compute_farneback(self, prev_gray: np.ndarray, gray: np.ndarray) -> np.ndarray:
-        """Compute flow using Farneback algorithm."""
-        flow = cv2.calcOpticalFlowFarneback(
-            prev_gray, gray, None,
-            pyr_scale=0.5, levels=5, winsize=15,
-            iterations=3, poly_n=7, poly_sigma=1.5,
-            flags=cv2.OPTFLOW_FARNEBACK_GAUSSIAN
-        )
-        return flow
-
-    def _segment_motion(self, magnitude: np.ndarray, k: int = 3) -> np.ndarray:
-        """K-means clustering on flow magnitude for motion segmentation."""
-        mag_flat = magnitude.flatten().reshape(-1, 1).astype(np.float32)
-        criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 10, 1.0)
-        _, labels, centers = cv2.kmeans(mag_flat, k, None, criteria, 3, cv2.KMEANS_PP_CENTERS)
-
-        # Highest magnitude cluster = foreground motion
-        max_center_idx = np.argmax(centers)
-        motion_mask = (labels.reshape(magnitude.shape) == max_center_idx).astype(np.uint8) * 255
-
-        # Clean up
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-        motion_mask = cv2.morphologyEx(motion_mask, cv2.MORPH_CLOSE, kernel)
-        motion_mask = cv2.morphologyEx(motion_mask, cv2.MORPH_OPEN, kernel)
-
-        return motion_mask
-
-    def _background_subtract(self, frame: np.ndarray) -> np.ndarray:
-        """Background subtraction using MOG2 or KNN."""
-        if self.bg_method == "knn":
-            return self.bg_subtractor_knn.apply(frame)
-        return self.bg_subtractor_mog.apply(frame)
-
-    def draw_flow_arrows(self, frame: np.ndarray, flow: np.ndarray,
-                         step: int = 20, scale: float = 3.0) -> np.ndarray:
-        """Draw sparse motion arrows on frame."""
-        annotated = frame.copy()
-        h, w = flow.shape[:2]
-
-        for y in range(0, h, step):
-            for x in range(0, w, step):
-                fx, fy = flow[y, x]
-                mag = np.sqrt(fx ** 2 + fy ** 2)
-                if mag < 1.0:
-                    continue
-                end_pt = (int(x + fx * scale), int(y + fy * scale))
-                # Color by magnitude
-                color_val = min(255, int(mag * 20))
-                color = (0, color_val, 255 - color_val)
-                cv2.arrowedLine(annotated, (x, y), end_pt, color, 1, cv2.LINE_AA, tipLength=0.3)
-
-        return annotated
-
-    def reset(self):
-        """Reset state for new video."""
-        self.prev_gray = None
-        self.prev_frame = None

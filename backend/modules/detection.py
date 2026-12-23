@@ -1,205 +1,254 @@
 """
-OMNIVIS — Object Detection Module
-YOLOv8x multi-class detection with TensorRT optimization support.
+OMNIVIS — Object Detection / Instance Segmentation / Pose Module
+Ultralytics YOLOv8 (detect, -seg, -pose) with lazy, thread-safe model loading.
+
+Models are resolved from ``backend/models`` (or ``backend/``) and downloaded
+from the official Ultralytics release on first use. With ``OMNIVIS_RUNTIME=onnx``
+(or when PyTorch is not installed) the ONNX exports run on onnxruntime instead. Switching models never
+blocks the stream: the new model loads in the background while the previous
+one keeps serving frames.
 """
+import logging
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
 import cv2
 import numpy as np
-import time
-import logging
-from typing import List, Dict, Any, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+MODELS_DIR = BACKEND_DIR / "models"
+
+SUPPORTED_VARIANTS = ["yolov8n", "yolov8s", "yolov8m", "yolov8l", "yolov8x"]
+
+# COCO-17 skeleton (pairs of keypoint indices) used by the pose overlay.
+POSE_SKELETON = [
+    (5, 7), (7, 9), (6, 8), (8, 10), (5, 6), (5, 11), (6, 12), (11, 12),
+    (11, 13), (13, 15), (12, 14), (14, 16), (0, 1), (0, 2), (1, 3), (2, 4),
+]
+
+
+def resolve_device() -> str:
+    from modules.onnx_runtime import use_onnx
+    if use_onnx():
+        return "cpu"
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return "cuda:0"
+    except Exception:  # pragma: no cover - torch missing
+        pass
+    return "cpu"
+
+
+def resolve_weights(name: str) -> str:
+    """Return a local path for ``name`` (e.g. ``yolov8n-seg``), downloading it if needed."""
+    fname = name if name.endswith(".pt") else f"{name}.pt"
+    for candidate in (MODELS_DIR / fname, BACKEND_DIR / fname):
+        if candidate.exists():
+            return str(candidate)
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    from ultralytics.utils.downloads import attempt_download_asset
+    path = attempt_download_asset(str(MODELS_DIR / fname))
+    if not Path(path).exists():
+        raise FileNotFoundError(f"Could not obtain weights for {name}")
+    return str(path)
+
+
+class YOLOModelPool:
+    """Caches YOLO models by name; loads them synchronously or in the background."""
+
+    def __init__(self, device: Optional[str] = None):
+        self.device = device or resolve_device()
+        self._models: Dict[str, Any] = {}
+        self._locks: Dict[str, threading.Lock] = {}
+        self._loading: Dict[str, bool] = {}
+        self._errors: Dict[str, str] = {}
+        self._pool_lock = threading.Lock()
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="yolo-loader")
+
+    def is_loaded(self, name: str) -> bool:
+        return name in self._models
+
+    def is_loading(self, name: str) -> bool:
+        return self._loading.get(name, False)
+
+    def error(self, name: str) -> Optional[str]:
+        return self._errors.get(name)
+
+    def loaded_names(self) -> List[str]:
+        return list(self._models.keys())
+
+    def load(self, name: str):
+        """Blocking load (no-op when cached)."""
+        if name in self._models:
+            return self._models[name]
+        with self._pool_lock:
+            if name in self._models:
+                return self._models[name]
+            self._loading[name] = True
+        try:
+            from modules.onnx_runtime import OnnxYOLO, resolve_onnx, use_onnx
+            t0 = time.perf_counter()
+            if use_onnx():
+                model = OnnxYOLO(resolve_onnx(name))
+            else:
+                from ultralytics import YOLO
+                model = YOLO(resolve_weights(name))
+            # Warm-up so the first real frame is not slow.
+            model.predict(np.zeros((320, 320, 3), dtype=np.uint8), imgsz=320,
+                          device=self.device, verbose=False)
+            self._models[name] = model
+            self._locks[name] = threading.Lock()
+            self._errors.pop(name, None)
+            logger.info("Loaded %s on %s in %.1fs", name, self.device, time.perf_counter() - t0)
+            return model
+        except Exception as exc:
+            self._errors[name] = str(exc)
+            logger.error("Failed to load %s: %s", name, exc)
+            raise
+        finally:
+            self._loading[name] = False
+
+    def load_async(self, name: str) -> None:
+        if name in self._models or self._loading.get(name):
+            return
+        self._loading[name] = True
+
+        def _job():
+            try:
+                self._loading[name] = False  # let load() take ownership
+                self.load(name)
+            except Exception:
+                pass
+
+        self._executor.submit(_job)
+
+    def predict(self, name: str, frame: np.ndarray, **kwargs):
+        model = self._models[name]
+        with self._locks[name]:
+            return model.predict(frame, device=self.device, verbose=False, **kwargs)
+
 
 class ObjectDetector:
-    """YOLOv8-based multi-class object detector."""
+    """YOLOv8 detector with optional instance masks (``-seg``) and pose (``-pose``)."""
 
-    COCO_CLASSES = [
-        "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck",
-        "boat", "traffic light", "fire hydrant", "stop sign", "parking meter", "bench",
-        "bird", "cat", "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra",
-        "giraffe", "backpack", "umbrella", "handbag", "tie", "suitcase", "frisbee",
-        "skis", "snowboard", "sports ball", "kite", "baseball bat", "baseball glove",
-        "skateboard", "surfboard", "tennis racket", "bottle", "wine glass", "cup",
-        "fork", "knife", "spoon", "bowl", "banana", "apple", "sandwich", "orange",
-        "broccoli", "carrot", "hot dog", "pizza", "donut", "cake", "chair", "couch",
-        "potted plant", "bed", "dining table", "toilet", "tv", "laptop", "mouse",
-        "remote", "keyboard", "cell phone", "microwave", "oven", "toaster", "sink",
-        "refrigerator", "book", "clock", "vase", "scissors", "teddy bear",
-        "hair drier", "toothbrush"
-    ]
+    def __init__(self, pool: Optional[YOLOModelPool] = None, default_variant: str = "yolov8n",
+                 imgsz: int = 640, preload: bool = True):
+        self.pool = pool or YOLOModelPool()
+        self.default_variant = default_variant
+        self.imgsz = imgsz
+        self.half = self.pool.device.startswith("cuda")
+        if preload:
+            self.pool.load(default_variant)
 
-    CUSTOM_CLASSES = [
-        "scalpel", "forceps", "syringe", "stethoscope", "x-ray",
-        "speed_limit", "yield_sign", "no_entry", "crosswalk_sign", "highway_sign",
-        "hard_hat", "safety_vest", "fire_extinguisher", "gas_mask", "hazmat_barrel",
-        "crane", "forklift", "conveyor_belt", "welding_torch", "circuit_board"
-    ]
+    @property
+    def device(self) -> str:
+        return self.pool.device
 
-    def __init__(self, model_variant: str = "yolov8x", confidence: float = 0.5,
-                 nms_threshold: float = 0.45, device: str = "auto"):
-        self.model_variant = model_variant
-        self.confidence = confidence
-        self.nms_threshold = nms_threshold
-        self.device = device
-        self.model = None
-        self.all_classes = self.COCO_CLASSES + self.CUSTOM_CLASSES
-        self.loaded = False
-        self._load_model()
+    # ── Model selection ────────────────────────────────────────
+    def _pick_model(self, variant: str, segment: bool) -> Optional[str]:
+        """Return the best *loaded* model for the request, scheduling the ideal one."""
+        wanted = f"{variant}-seg" if segment else variant
+        if self.pool.is_loaded(wanted):
+            return wanted
+        if not self.pool.error(wanted):
+            self.pool.load_async(wanted)
+        # Fall back to anything already loaded, preferring the same task.
+        fallbacks = [f"{self.default_variant}-seg", f"{variant}", self.default_variant] if segment \
+            else [variant, self.default_variant, f"{variant}-seg", f"{self.default_variant}-seg"]
+        for name in fallbacks:
+            if self.pool.is_loaded(name):
+                return name
+        for name in self.pool.loaded_names():
+            if not name.endswith("-pose"):
+                return name
+        return None
 
-    def _load_model(self):
-        """Load YOLOv8 model via Ultralytics."""
-        try:
-            from ultralytics import YOLO
-            model_file = f"{self.model_variant}.pt"
-            self.model = YOLO(model_file)
-            if self.device == "auto":
-                import torch
-                self.device = "cuda" if torch.cuda.is_available() else "cpu"
-            self.loaded = True
-            logger.info(f"YOLOv8 model loaded: {self.model_variant} on {self.device}")
-        except Exception as e:
-            logger.warning(f"YOLOv8 load failed: {e}. Using OpenCV DNN fallback.")
-            self._load_opencv_fallback()
+    def model_status(self, variant: str, segment: bool) -> Dict[str, Any]:
+        wanted = f"{variant}-seg" if segment else variant
+        return {
+            "requested": wanted,
+            "loading": self.pool.is_loading(wanted),
+            "error": self.pool.error(wanted),
+        }
 
-    def _load_opencv_fallback(self):
-        """Fallback to OpenCV DNN if Ultralytics not available."""
-        try:
-            # Try to load ONNX model if available
-            import os
-            onnx_path = os.path.join(os.path.dirname(__file__), "..", "models", "yolov8x.onnx")
-            if os.path.exists(onnx_path):
-                self.model = cv2.dnn.readNetFromONNX(onnx_path)
-                self.loaded = True
-                logger.info("Loaded YOLOv8 via OpenCV DNN (ONNX)")
-            else:
-                self.loaded = False
-                logger.warning("No model file found. Detection will use simulation mode.")
-        except Exception as e:
-            self.loaded = False
-            logger.warning(f"OpenCV DNN fallback failed: {e}")
-
-    def detect(self, frame: np.ndarray) -> Dict[str, Any]:
-        """Run detection on a single frame."""
+    # ── Inference ──────────────────────────────────────────────
+    def detect(self, frame: np.ndarray, variant: Optional[str] = None, confidence: float = 0.35,
+               iou: float = 0.45, segment: bool = False, max_det: int = 100) -> Dict[str, Any]:
         start = time.perf_counter()
+        variant = variant or self.default_variant
+        name = self._pick_model(variant, segment)
+        if name is None:
+            return {"detections": [], "inference_ms": 0.0, "model": None,
+                    "device": self.device, "error": "No detection model loaded"}
 
-        if self.model is not None and self.loaded:
-            try:
-                results = self._run_ultralytics(frame)
-            except Exception:
-                results = self._simulate_detections(frame)
-        else:
-            results = self._simulate_detections(frame)
-
-        inference_ms = (time.perf_counter() - start) * 1000
-
+        results = self.pool.predict(name, frame, conf=confidence, iou=iou, imgsz=self.imgsz,
+                                    half=self.half, max_det=max_det)
+        detections = self._parse(results[0], with_masks=name.endswith("-seg"))
         return {
-            "detections": results,
-            "inference_ms": inference_ms,
-            "model": self.model_variant,
+            "detections": detections,
+            "inference_ms": round((time.perf_counter() - start) * 1000, 1),
+            "model": name,
             "device": self.device,
+            "has_masks": name.endswith("-seg"),
         }
 
-    def _run_ultralytics(self, frame: np.ndarray) -> List[Dict]:
-        """Run detection using Ultralytics YOLO."""
-        results = self.model(
-            frame,
-            conf=self.confidence,
-            iou=self.nms_threshold,
-            device=self.device,
-            verbose=False,
-        )
-        detections = []
-        for r in results:
-            boxes = r.boxes
-            if boxes is None:
-                continue
+    def estimate_pose(self, frame: np.ndarray, confidence: float = 0.4) -> Dict[str, Any]:
+        """Run YOLOv8n-pose; returns persons with 17 COCO keypoints ``[x, y, score]``."""
+        start = time.perf_counter()
+        name = "yolov8n-pose"
+        if not self.pool.is_loaded(name):
+            if not self.pool.error(name):
+                self.pool.load_async(name)
+            return {"persons": [], "inference_ms": 0.0, "loading": self.pool.is_loading(name),
+                    "error": self.pool.error(name)}
+        r = self.pool.predict(name, frame, conf=confidence, imgsz=self.imgsz, half=self.half)[0]
+        persons = []
+        if r.keypoints is not None and r.boxes is not None and len(r.boxes):
+            kpts = r.keypoints.data.cpu().numpy()  # (N, 17, 3)
+            boxes = r.boxes.xyxy.cpu().numpy()
+            confs = r.boxes.conf.cpu().numpy()
             for i in range(len(boxes)):
-                box = boxes[i]
-                x1, y1, x2, y2 = box.xyxy[0].cpu().numpy()
-                conf = float(box.conf[0].cpu().numpy())
-                cls_id = int(box.cls[0].cpu().numpy())
-                cls_name = r.names.get(cls_id, f"class_{cls_id}")
-
-                detections.append({
-                    "class_name": cls_name,
-                    "class_id": cls_id,
-                    "confidence": round(conf, 4),
-                    "bbox": {
-                        "x1": round(float(x1), 1),
-                        "y1": round(float(y1), 1),
-                        "x2": round(float(x2), 1),
-                        "y2": round(float(y2), 1),
-                    }
+                x1, y1, x2, y2 = boxes[i]
+                persons.append({
+                    "bbox": {"x1": round(float(x1), 1), "y1": round(float(y1), 1),
+                             "x2": round(float(x2), 1), "y2": round(float(y2), 1)},
+                    "confidence": round(float(confs[i]), 3),
+                    "keypoints": [[round(float(p[0]), 1), round(float(p[1]), 1), round(float(p[2]), 2)]
+                                  for p in kpts[i]],
                 })
-        return detections
+        return {"persons": persons, "inference_ms": round((time.perf_counter() - start) * 1000, 1)}
 
-    def _simulate_detections(self, frame: np.ndarray) -> List[Dict]:
-        """Generate realistic simulated detections for demo mode."""
-        h, w = frame.shape[:2]
-        detections = []
-
-        # Use basic image analysis to generate plausible detections
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        blurred = cv2.GaussianBlur(gray, (21, 21), 0)
-
-        # Edge-based region proposals
-        edges = cv2.Canny(blurred, 30, 100)
-        contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-        # Filter by area and generate detections
-        valid_contours = [c for c in contours if cv2.contourArea(c) > (w * h * 0.005)]
-        valid_contours = sorted(valid_contours, key=cv2.contourArea, reverse=True)[:15]
-
-        np.random.seed(int(time.time() * 10) % 2**31)
-        for i, contour in enumerate(valid_contours):
-            x, y, cw, ch = cv2.boundingRect(contour)
-            # Ensure minimum size
-            if cw < 30 or ch < 30:
-                continue
-            # Assign class based on aspect ratio and position
-            aspect = cw / max(ch, 1)
-            if aspect > 1.5:
-                cls_name = np.random.choice(["car", "truck", "bus", "dining table"])
-            elif aspect < 0.6:
-                cls_name = np.random.choice(["person", "traffic light", "bottle"])
-            else:
-                cls_name = np.random.choice(["chair", "dog", "cat", "backpack", "cell phone"])
-
-            cls_id = self.COCO_CLASSES.index(cls_name) if cls_name in self.COCO_CLASSES else 0
-
-            detections.append({
-                "class_name": cls_name,
+    @staticmethod
+    def _parse(r, with_masks: bool) -> List[Dict[str, Any]]:
+        detections: List[Dict[str, Any]] = []
+        boxes = r.boxes
+        if boxes is None or len(boxes) == 0:
+            return detections
+        xyxy = boxes.xyxy.cpu().numpy()
+        confs = boxes.conf.cpu().numpy()
+        clss = boxes.cls.cpu().numpy().astype(int)
+        polygons = None
+        if with_masks and r.masks is not None:
+            polygons = r.masks.xy  # list of (K, 2) arrays in image coordinates
+        for i in range(len(xyxy)):
+            x1, y1, x2, y2 = xyxy[i]
+            cls_id = int(clss[i])
+            det = {
+                "class_name": r.names.get(cls_id, f"class_{cls_id}"),
                 "class_id": cls_id,
-                "confidence": round(0.5 + np.random.random() * 0.45, 4),
-                "bbox": {
-                    "x1": round(float(x), 1),
-                    "y1": round(float(y), 1),
-                    "x2": round(float(x + cw), 1),
-                    "y2": round(float(y + ch), 1),
-                }
-            })
-
+                "confidence": round(float(confs[i]), 4),
+                "bbox": {"x1": round(float(x1), 1), "y1": round(float(y1), 1),
+                         "x2": round(float(x2), 1), "y2": round(float(y2), 1)},
+            }
+            if polygons is not None and i < len(polygons) and len(polygons[i]) >= 3:
+                poly = polygons[i].astype(np.float32).reshape(-1, 1, 2)
+                poly = cv2.approxPolyDP(poly, 1.5, True).reshape(-1, 2)
+                det["polygon"] = poly.round().astype(int).tolist()
+            detections.append(det)
         return detections
-
-    def update_config(self, confidence: Optional[float] = None,
-                      nms_threshold: Optional[float] = None,
-                      model_variant: Optional[str] = None):
-        """Update detector configuration live."""
-        if confidence is not None:
-            self.confidence = confidence
-        if nms_threshold is not None:
-            self.nms_threshold = nms_threshold
-        if model_variant and model_variant != self.model_variant:
-            self.model_variant = model_variant
-            self._load_model()
-
-    def get_stats(self) -> Dict:
-        return {
-            "model": self.model_variant,
-            "device": self.device,
-            "loaded": self.loaded,
-            "confidence_threshold": self.confidence,
-            "nms_threshold": self.nms_threshold,
-            "num_classes": len(self.all_classes),
-        }

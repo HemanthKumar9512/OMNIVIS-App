@@ -2,7 +2,7 @@
 OMNIVIS — Pydantic Schemas
 Request/response models for all API endpoints.
 """
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from typing import Optional, List, Dict, Any
 from datetime import datetime
 from enum import Enum
@@ -67,7 +67,11 @@ class RegisterRequest(BaseModel):
 
 class OAuthCallback(BaseModel):
     code: str
-    provider: str  # google or github
+    provider: Optional[str] = None  # google or github (also given in the URL)
+
+
+class RefreshRequest(BaseModel):
+    refresh_token: str
 
 
 # ── User Schemas ───────────────────────────────────────────────
@@ -129,6 +133,7 @@ class FrameDetections(BaseModel):
 
 # ── Module Config Schemas ──────────────────────────────────────
 class ModuleConfig(BaseModel):
+    model_config = ConfigDict(protected_namespaces=())
     enabled: bool = True
     confidence_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
     nms_threshold: float = Field(default=0.45, ge=0.0, le=1.0)
@@ -147,6 +152,7 @@ class PipelineConfig(BaseModel):
 
 # ── Model Switch Schema ───────────────────────────────────────
 class ModelSwitchRequest(BaseModel):
+    model_config = ConfigDict(protected_namespaces=())
     module: ModuleNameEnum
     model_name: str
     variant: Optional[str] = None
@@ -212,7 +218,7 @@ class ReportRequest(BaseModel):
 # ── Health Check ──────────────────────────────────────────────
 class HealthResponse(BaseModel):
     status: str = "healthy"
-    version: str = "1.0.0"
+    version: str = "2.0.0"
     gpu_available: bool = False
     gpu_name: Optional[str] = None
     active_sessions: int = 0

@@ -1,374 +1,180 @@
 # 🔮 OMNIVIS — Omniscient Vision Intelligence System
 
-<div align="center">
+Real-time, multi-module computer-vision platform. A FastAPI backend runs a shared
+model registry and a per-stream pipeline; a React dashboard streams webcam / video /
+image / RTSP / YouTube input and visualises every module live.
 
-**Production-grade, globally deployable, real-time autonomous perception engine**
+| Module | Implementation |
+|---|---|
+| Object detection | YOLOv8 (n/s/m/l/x, hot-swappable at runtime) |
+| Instance segmentation | YOLOv8-seg polygons |
+| Multi-object tracking | ByteTrack-style two-stage association + Kalman filter, class-gated |
+| Trajectory forecasting | Weighted polynomial fit with damped extrapolation + uncertainty |
+| Monocular depth | MiDaS (MiDaS_small on CPU, DPT_Hybrid on GPU) |
+| 3D reconstruction | Depth back-projection point cloud (WebGL viewer) · sparse ORB SfM fallback |
+| Optical flow | DIS dense flow (RAFT-small on CUDA, Farneback fallback) |
+| Face detection | YuNet CNN (Haar fallback) with 5-point landmarks, optional privacy blur |
+| Pose & gait | YOLOv8-pose → joint angles, posture (standing/sitting/walking/running/fallen), cadence, knee symmetry |
+| Scene graph | Directed spatial/semantic relations (riding, holding, inside, in front of, …) |
+| Anomaly detection | Time-based rules (crowd, loitering, abandoned object, fall, wrong way, stopped vehicle, pedestrian risk, sudden motion, lighting change) + z-score / IsolationForest / One-Class SVM ensemble |
 
-*Sees, understands, reconstructs, predicts, and acts on any visual input.*
-
-[![Python](https://img.shields.io/badge/Python-3.11+-3776ab?logo=python&logoColor=white)](https://python.org)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
-[![React](https://img.shields.io/badge/React-18+-61dafb?logo=react&logoColor=black)](https://react.dev)
-[![PyTorch](https://img.shields.io/badge/PyTorch-2.x-ee4c2c?logo=pytorch&logoColor=white)](https://pytorch.org)
-[![Docker](https://img.shields.io/badge/Docker-Compose-2496ed?logo=docker&logoColor=white)](https://docker.com)
-
-</div>
-
----
-
-## 📋 Table of Contents
-
-- [Features](#-features)
-- [Architecture](#-architecture)
-- [Prerequisites](#-prerequisites)
-- [Quick Start — Development Mode](#-quick-start--development-mode)
-- [Docker Deployment](#-docker-deployment)
-- [Project Structure](#-project-structure)
-- [API Documentation](#-api-documentation)
-- [Configuration](#-configuration)
-- [Troubleshooting](#-troubleshooting)
+Platform: session recording to SQL (SQLite or PostgreSQL), PDF session reports, JWT /
+API-key / OAuth auth, Prometheus metrics, camera calibration, Celery batch jobs,
+English / தமிழ் / हिंदी UI, dark & light themes, panel video recording and screenshots.
 
 ---
 
-## ✨ Features
+## 🚀 Quick start (development)
 
-### Computer Vision Modules (13 total)
-| Module | Model | Description |
-|--------|-------|-------------|
-| 🎯 Object Detection | YOLOv8x | 80 COCO + 20 custom classes, TensorRT FP16 |
-| 🧩 Instance Segmentation | Mask R-CNN | ResNet-101-FPN, pixel-perfect masks |
-| 🎨 Semantic Segmentation | DeepLabV3+ | MobileNetV3/ResNet-101, per-pixel labels |
-| 👤 Face Analysis | RetinaFace + ArcFace | Detection, recognition, age/gender/emotion |
-| 🌊 Optical Flow | RAFT | Dense motion field + Farneback fallback |
-| 🏔️ Depth Estimation | MiDaS v3.1 | Monocular depth + depth from defocus |
-| 🧊 3D Reconstruction | ORB-SfM | Feature matching + triangulation + point cloud |
-| 📍 Multi-Object Tracking | ByteTrack | Kalman filter + persistent track IDs |
-| 🕸️ Scene Graph | GNN RelTransformer | Object relationship prediction |
-| 📐 Trajectory Prediction | Social-LSTM | 12-step prediction with uncertainty cones |
-| 🚨 Anomaly Detection | SVM + Autoencoder + IsoForest | Ensemble anomaly scoring |
-| 🚶 Gait Analysis | MediaPipe + LSTM | Pose estimation + gait classification |
-| 🎬 Action Recognition | SlowFast/R3D | 400 Kinetics action classes |
+Requirements: Python 3.9–3.11, Node 18+. A GPU is optional. On CPU the default
+configuration runs at roughly 1–3 FPS with every module on; turn modules off for more speed.
 
-### Platform Features
-- 🖥️ **4-panel live canvas grid** — each independently configurable
-- 📊 **Real-time metric charts** — FPS, latency, detections, tracks
-- 🧊 **3D point cloud viewer** — WebGL with orbit controls
-- 🕸️ **Scene graph visualization** — force-directed graph
-- 🌙 **Dark/light theme** — glassmorphic design
-- 🌐 **Multi-language UI** — English, Tamil, Hindi
-- 🔒 **JWT + OAuth2 auth** — Google/GitHub login
-- 📄 **PDF report generation** — session summaries
-- 🐳 **Docker deployment** — GPU-enabled, 7 services
+```bash
+# 1 — backend
+cd backend
+python -m venv .venv && .venv\Scripts\activate        # Linux/macOS: source .venv/bin/activate
+pip install -r requirements.txt                          # CUDA: install the matching torch build first
+uvicorn main:app --port 8000
 
----
+# 2 — frontend (new terminal)
+cd frontend
+npm install
+npm run dev                                              # http://localhost:5173 (proxies /api and /ws to :8000)
+```
+
+**Single-port mode:** run `npm run build` once in `frontend/`. The backend then serves
+the built UI itself at **http://localhost:8000**.
+
+Model weights (YOLOv8, YuNet, MiDaS) download automatically on first use into
+`backend/models` and the torch hub cache. The server warms the default models up in the
+background at startup.
+
+### Using it
+1. Pick an **input source**: webcam, an image/video file, or a stream URL
+   (`rtsp://…`, an `http://…` video, or a YouTube link; these are decoded server-side).
+2. Press **Start analysis**.
+3. Choose what each of the four panels shows (detection, segmentation, tracking, depth,
+   flow, faces, pose, 3D point cloud, scene graph). You can also toggle labels, take a
+   screenshot, or go fullscreen (Esc exits).
+4. Toggle modules and tune the confidence and NMS thresholds or the model. Changes apply
+   immediately; a still image is re-processed automatically.
+5. Use the header to download the **PDF session report** or record a panel to WebM.
+
+## 🌍 Free cloud deployment (Render)
+
+The repository includes a Render Blueprint (`render.yaml`) and a lightweight image,
+`Dockerfile.lite`, that fits Render's free plan (512 MB RAM, 0.1 CPU):
+
+- **Build time.** Models are exported to ONNX in a build-only stage. The runtime uses
+  `onnxruntime` instead of PyTorch, which matches PyTorch's output (same detections,
+  depth correlation 0.99) and is about 2× faster on CPU.
+- **Defaults.** Streams start with segmentation, depth, 3D and pose switched off (they
+  can still be turned on in the UI). Depth runs every 6th frame and faces every 3rd.
+  Only `yolov8n` is offered.
+- **Hardening.** Stream URLs that point at private or internal addresses are refused,
+  and uploads are capped at 50 MB.
+
+Deploy: push this repository to GitHub, then in the Render dashboard choose **New →
+Blueprint**, pick the repository, and click **Apply**. The first build takes about
+10–15 minutes. Free services sleep after 15 minutes without traffic, and the first visit
+afterwards takes about a minute to wake. The SQLite database is reset whenever the
+service restarts.
+
+Test the free-tier limits locally:
+```bash
+docker build -f Dockerfile.lite -t omnivis-lite .
+docker run --rm -p 10000:10000 --memory=512m --cpus=0.1 omnivis-lite
+```
+
+The full PyTorch image (`Dockerfile`, port 7860) is for machines with at least 2 GB RAM
+(a VM, Hugging Face Spaces, or Oracle Cloud's free ARM instance).
+
+## 🐳 Docker
+
+```bash
+docker compose up -d --build      # frontend :3000 (nginx proxies /api and /ws), backend :8000
+```
+The compose file requests an NVIDIA GPU. For CPU-only hosts, remove the backend's
+`deploy.resources` block.
+
+## 🧪 Tests
+
+```bash
+cd backend && python -m pytest -q
+```
+The tests cover tracking, anomaly rules, the scene graph and trajectory. They also run
+real inference end to end: `/api/infer`, uploads, the auth flow, a WebSocket stream, the
+session summary and the PDF report.
 
 ## 🏗 Architecture
 
 ```
-Camera/Stream → Frame Buffer
-    ↓
-Frame Preprocessor
-    ↓
-[Parallel GPU threads]
-    ├─ Module 1: YOLOv8 + Mask RCNN + Face
-    ├─ Module 2A: RAFT Optical Flow + SlowFast
-    ├─ Module 2B: ORB-SfM + MiDaS Depth
-    └─ Module 3: ByteTrack + GNN + SVM
-    ↓
-Result Aggregator → WebSocket → React Dashboard
+Browser ── one WebSocket (/ws/stream) ──► StreamConnection
+  capture → JPEG (≤640 px)                  ├─ reader task  (latest-frame slot → backpressure)
+  one frame in flight (adaptive FPS)        └─ processor task → StreamPipeline (thread pool)
+  results drawn on the exact frame sent          detection/seg → tracking → trajectory
+                                                 depth (every 3rd frame on CPU) → point cloud
+                                                 flow · faces (every 2nd) · pose/gait
+                                                 scene graph → anomaly ensemble
+                                             ModelRegistry (shared, lazy, thread-safe)
+                                             SessionRecorder → SQL (metrics, detections, anomalies)
 ```
 
----
+Backend layout: `main.py` (app, WebSocket protocol, URL sources), `pipeline.py`
+(registry + per-stream pipeline), `modules/` (one file per CV module), `api/` (REST, auth,
+schemas), `db/` (models, recorder), `utils/` (PDF reporter, calibration),
+`workers/celery_app.py`.
 
-## 📌 Prerequisites
+Frontend layout: `lib/stream.ts` (WebSocket client), `lib/draw.ts` (canvas overlays),
+`store/omnivis.store.ts` (Zustand), `components/` (panels, sidebars, 3D and graph views),
+`hooks/` (camera, frame pump, metrics), `i18n/`.
 
-### For Development Mode (Recommended for first run)
+## 📡 API
 
-1. **Python 3.11+**
-   ```bash
-   # Download from https://www.python.org/downloads/
-   python --version  # Should show 3.11+
-   ```
-
-2. **Node.js 18+ & npm**
-   ```bash
-   # Download from https://nodejs.org/
-   node --version  # Should show 18+
-   npm --version
-   ```
-
-3. **Git** (optional)
-
-### For Docker Mode
-
-1. **Docker Desktop** with Docker Compose v2
-2. **NVIDIA Container Toolkit** (for GPU support)
-
----
-
-## 🚀 Quick Start — Development Mode
-
-### Step 1: Install Backend Dependencies
-
-```powershell
-# Navigate to backend
-cd D:\OMNIVIS\backend
-
-# Create virtual environment
-python -m venv venv
-.\venv\Scripts\activate
-
-# Install core dependencies (CPU mode — works without GPU)
-pip install fastapi uvicorn[standard] websockets python-multipart
-pip install opencv-python-headless numpy
-pip install sqlalchemy aiosqlite  # SQLite for dev (no PostgreSQL needed)
-pip install python-jose[cryptography] passlib[bcrypt]
-pip install scikit-learn psutil Pillow pydantic
-
-# Optional: Install ML models (requires more disk space)
-pip install ultralytics          # YOLOv8 (~50MB)
-pip install torch torchvision    # PyTorch (~2GB)
-pip install mediapipe            # Face/pose detection (~100MB)
-```
-
-### Step 2: Configure Backend for Development
-
-For development without PostgreSQL, create a `.env` file:
-
-```powershell
-# In D:\OMNIVIS\backend\.env
-echo "DATABASE_URL=sqlite+aiosqlite:///./omnivis_dev.db" > .env
-```
-
-Or modify `db/session.py` to use SQLite:
-```python
-DATABASE_URL = "sqlite+aiosqlite:///./omnivis_dev.db"
-```
-
-### Step 3: Start Backend
-
-```powershell
-cd D:\OMNIVIS\backend
-.\venv\Scripts\activate
-uvicorn main:app --host 0.0.0.0 --port 8000 --reload
-```
-
-The API will be available at:
-- **REST API**: http://localhost:8000/docs (Swagger UI)
-- **Health Check**: http://localhost:8000/api/health
-- **WebSocket**: ws://localhost:8000/ws/stream
-
-### Step 4: Install Frontend Dependencies
-
-```powershell
-# Open a NEW terminal
-cd D:\OMNIVIS\frontend
-npm install
-```
-
-### Step 5: Start Frontend
-
-```powershell
-cd D:\OMNIVIS\frontend
-npm run dev
-```
-
-The dashboard will be available at: **http://localhost:5173**
-
-### Step 6: Connect & Use
-
-1. Open http://localhost:5173 in your browser
-2. The app will auto-connect to the backend WebSocket
-3. Allow camera access when prompted
-4. Toggle modules on/off in the left sidebar
-5. View real-time metrics in the right sidebar
-
----
-
-## 🐳 Docker Deployment
-
-### Full Stack (GPU)
-
-```bash
-cd D:\OMNIVIS
-
-# Build and start all services
-docker compose up --build -d
-
-# View logs
-docker compose logs -f backend
-
-# Stop all services
-docker compose down
-```
-
-### CPU-only Mode
-
-Remove the GPU reservation from `docker-compose.yml`:
-```yaml
-# Comment out or remove:
-# deploy:
-#   resources:
-#     reservations:
-#       devices:
-#         - driver: nvidia
-#           count: 1
-#           capabilities: [gpu]
-```
-
-### Access Points
-
-| Service | URL |
-|---------|-----|
-| Frontend | http://localhost:3000 |
-| Backend API | http://localhost:8000/docs |
-| NGINX (Production) | http://localhost:80 |
-| Prometheus | http://localhost:9090 |
-| Grafana | http://localhost:3001 (admin/omnivis) |
-
----
-
-## 📁 Project Structure
-
-```
-omnivis/
-├── backend/
-│   ├── main.py                  # FastAPI app + WebSocket
-│   ├── modules/
-│   │   ├── detection.py         # YOLOv8 multi-class detection
-│   │   ├── segmentation.py      # Mask R-CNN + DeepLabV3+
-│   │   ├── face.py              # RetinaFace + ArcFace + attributes
-│   │   ├── optical_flow.py      # RAFT + Farneback
-│   │   ├── depth.py             # MiDaS monocular depth
-│   │   ├── reconstruction.py    # SfM + wavelet analysis
-│   │   ├── tracking.py          # ByteTrack + Kalman filter
-│   │   ├── scene_graph.py       # GNN scene graph
-│   │   ├── trajectory.py        # Social-LSTM
-│   │   ├── anomaly.py           # SVM + Autoencoder + IsoForest
-│   │   ├── gait.py              # MediaPipe + LSTM gait
-│   │   ├── action.py            # SlowFast action recognition
-│   │   └── gan.py               # StyleGAN2 + CycleGAN
-│   ├── api/
-│   │   ├── routes.py            # REST endpoints
-│   │   ├── auth.py              # JWT + OAuth2
-│   │   └── schemas.py           # Pydantic models
-│   ├── db/
-│   │   ├── models.py            # SQLAlchemy ORM
-│   │   └── session.py           # DB connection
-│   ├── workers/
-│   │   └── celery_app.py        # Async task queue
-│   ├── utils/
-│   │   ├── encoder.py           # Frame encoding
-│   │   ├── calibration.py       # Camera calibration
-│   │   └── reporter.py          # PDF report generator
-│   ├── Dockerfile
-│   └── requirements.txt
-├── frontend/
-│   ├── src/
-│   │   ├── App.tsx              # Main dashboard layout
-│   │   ├── components/
-│   │   │   ├── CanvasPanel.tsx   # Video canvas panels
-│   │   │   ├── MetricChart.tsx   # Recharts line charts
-│   │   │   ├── SceneGraph3D.tsx  # D3 graph visualization
-│   │   │   ├── PointCloud3D.tsx  # 3D point cloud viewer
-│   │   │   ├── AlertBanner.tsx   # Anomaly alerts
-│   │   │   ├── DetectionStrip.tsx # Bottom chip bar
-│   │   │   ├── Sidebar.tsx       # Controls + analytics
-│   │   │   └── MetricGauge.tsx   # Circular gauges
-│   │   ├── hooks/
-│   │   │   ├── useWebSocket.ts   # WS connection manager
-│   │   │   ├── useCamera.ts      # Camera stream hook
-│   │   │   └── useMetrics.ts     # Metric state
-│   │   ├── store/
-│   │   │   └── omnivis.store.ts  # Zustand global state
-│   │   └── i18n/                 # EN, Tamil, Hindi
-│   ├── Dockerfile
-│   └── vite.config.ts
-├── docker-compose.yml           # 7 services
-├── nginx.conf                   # Reverse proxy
-├── prometheus.yml               # Metrics scraping
-└── README.md
-```
-
----
-
-## 📡 API Documentation
-
-### REST Endpoints
-
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| POST | `/api/auth/register` | Register new user |
-| POST | `/api/auth/login` | Login (JWT) |
-| POST | `/api/auth/oauth/{provider}` | OAuth2 login |
-| GET | `/api/auth/me` | Get current user |
-| POST | `/api/upload` | Upload image/video |
-| GET | `/api/sessions` | List sessions |
-| GET | `/api/session/{id}/report` | Download PDF report |
-| POST | `/api/model/switch` | Hot-swap model |
+| Method | Path | Description |
+|---|---|---|
+| GET | `/api/health` | Status, GPU, loaded modules |
+| GET | `/api/modules` | Per-module load state |
+| POST | `/api/infer` | Single image inference (`file`, `modules`, `confidence`, `variant`) |
+| POST | `/api/upload` · GET `/api/upload/{id}` | Video/image upload |
+| POST | `/api/model/switch` | Preload/switch detector |
+| GET | `/api/sessions` · `/api/session/{id}/summary` · `/api/session/{id}/report` | Session history, summary, PDF |
+| POST | `/api/auth/register` · `login` · `refresh` · `oauth` · GET `me` · POST `api-key` | Auth |
+| POST | `/api/calibrate` | Chessboard camera calibration |
 | GET | `/api/metrics/live` | Prometheus metrics |
-| POST | `/api/calibrate` | Camera calibration |
-| GET | `/api/health` | Health check |
+| WS | `/ws/stream` | Frames in, results out (`frame`, `config`, `start`, `source`, `reset`, `ping`) |
+| WS | `/ws/metrics` | System metrics every second |
 
-### WebSocket Channels
+Interactive docs: http://localhost:8000/docs
 
-| Channel | Purpose |
-|---------|---------|
-| `/ws/stream` | Main inference (send frames, receive results) |
-| `/ws/alerts` | Anomaly alert broadcast |
-| `/ws/metrics` | System performance metrics |
+## ⚙️ Configuration (`backend/.env`, all optional)
 
----
-
-## ⚙️ Configuration
-
-### Environment Variables
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `DATABASE_URL` | `postgresql+asyncpg://...` | Database connection |
-| `REDIS_URL` | `redis://localhost:6379/0` | Redis connection |
-| `JWT_SECRET_KEY` | (change in production!) | JWT signing key |
-| `GOOGLE_CLIENT_ID` | | Google OAuth2 client ID |
-| `GITHUB_CLIENT_ID` | | GitHub OAuth2 client ID |
-
----
+| Variable | Default | Purpose |
+|---|---|---|
+| `DATABASE_URL` | SQLite `backend/omnivis_dev.db` | `postgresql+asyncpg://…` for production |
+| `JWT_SECRET_KEY` | random per process | **Set in production** (otherwise tokens reset on restart) |
+| `OMNIVIS_MODEL` | `yolov8n` | Default detector |
+| `OMNIVIS_IMGSZ` | 512 CPU / 640 GPU | YOLO input size |
+| `OMNIVIS_DEPTH_MODEL` | `MiDaS_small` CPU / `DPT_Hybrid` GPU | Depth model |
+| `OMNIVIS_MAX_UPLOAD_MB` | 200 | Upload limit |
+| `OMNIVIS_SKIP_WARMUP` | — | `1` skips model warm-up at startup |
+| `OMNIVIS_SERVE_FRONTEND` | `1` | Serve `frontend/dist` from the backend |
+| `OMNIVIS_DISABLE_RAFT` | — | `1` forces DIS flow even on CUDA |
+| `OMNIVIS_RUNTIME` | `auto` | `torch`, `onnx`, or `auto` (torch if installed) |
+| `OMNIVIS_ORT_THREADS` | onnxruntime default | ONNX Runtime threads |
+| `OMNIVIS_DEFAULT_MODULES` | all except pose | Comma-separated modules a new stream starts with |
+| `OMNIVIS_DEPTH_INTERVAL` / `OMNIVIS_FACE_INTERVAL` | 3 / 2 on CPU | Run depth / faces every N frames |
+| `OMNIVIS_ALLOW_PRIVATE_URLS` | `1` | `0` refuses private/internal stream URLs (public servers) |
+| `CORS_ORIGINS` | `*` | Comma-separated allowed origins |
+| `REDIS_URL` | — | Celery broker for batch jobs |
+| `GOOGLE_CLIENT_ID/SECRET`, `GOOGLE_REDIRECT_URI`, `GITHUB_CLIENT_ID/SECRET` | — | OAuth login |
 
 ## 🔧 Troubleshooting
 
-### "Module X failed to load"
-This is normal on CPU-only systems. Modules gracefully fall back to simulation mode. Install optional dependencies for full functionality:
-```bash
-pip install ultralytics torch torchvision mediapipe insightface
-```
-
-### "WebSocket disconnected"
-1. Ensure the backend is running on port 8000
-2. Check CORS settings in `main.py`
-3. Verify the Vite proxy in `vite.config.ts`
-
-### "Camera access denied"
-- Open the app via `http://localhost:5173` (not file://)
-- Allow camera permissions in browser settings
-- Use HTTPS in production for camera access
-
-### GPU not detected
-```bash
-# Verify CUDA is available
-python -c "import torch; print(torch.cuda.is_available())"
-
-# Install CUDA-enabled PyTorch
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
-```
-
----
-
-## 📄 License
-
-MIT License — Built for educational and research purposes.
-
----
-
-<div align="center">
-<strong>OMNIVIS v1.0.0</strong> — Built with 🧠 by AI
-</div>
+- **Camera denied or unavailable:** browsers allow the camera only on `localhost` or HTTPS.
+- **First frame is slow:** models load lazily the first time they are used. The module
+  dots in the sidebar turn green when a model is ready.
+- **Low FPS on CPU:** keep `yolov8n` and switch off depth, pose and segmentation, or set
+  `OMNIVIS_IMGSZ=416`.
+- **GPU not used:** `python -c "import torch; print(torch.cuda.is_available())"`. If this
+  prints False, install the CUDA build of PyTorch.

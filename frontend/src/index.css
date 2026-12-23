@@ -22,6 +22,25 @@
   *::-webkit-scrollbar-thumb:hover {
     background: rgba(99, 102, 241, 0.5);
   }
+
+  /* Fix select dropdown options visibility */
+  select option {
+    background-color: #1e293b !important;
+    color: #e2e8f0 !important;
+    padding: 8px 12px;
+  }
+
+  /* Dark mode select styling */
+  select {
+    background-color: rgba(255, 255, 255, 0.05) !important;
+    color: #e2e8f0 !important;
+    border: 1px solid rgba(255, 255, 255, 0.1) !important;
+  }
+
+  select:focus {
+    border-color: rgba(99, 102, 241, 0.5) !important;
+    outline: none;
+  }
 }
 
 /* ── Glass Morphism ──────────────────────────────────────── */
@@ -31,6 +50,9 @@
   }
   .glass-strong {
     @apply bg-white/10 backdrop-blur-xl border border-white/15 rounded-xl;
+  }
+  .glass-menu {
+    @apply bg-slate-900/95 backdrop-blur-xl border border-white/15 rounded-xl shadow-2xl;
   }
   .glass-card {
     @apply bg-gradient-to-br from-white/[0.07] to-white/[0.03] backdrop-blur-lg border border-white/10 rounded-2xl shadow-xl;
@@ -78,7 +100,7 @@
            hover:border-omni-500/30;
   }
   .canvas-panel.fullscreen {
-    @apply fixed inset-0 z-50 rounded-none border-0;
+    @apply fixed inset-0 z-50 rounded-none border-0 bg-surface-950;
   }
 
   /* ── Metric Card ───────────────────────────────────────── */
@@ -175,3 +197,13 @@
 .canvas-overlay .controls {
   pointer-events: auto;
 }
+
+/* ── Utilities ───────────────────────────────────────────── */
+.scrollbar-hide { scrollbar-width: none; }
+.scrollbar-hide::-webkit-scrollbar { display: none; }
+
+/* ── Light theme ─────────────────────────────────────────────
+   The UI is designed dark-first; light mode inverts the chrome while
+   re-inverting media (video, canvases, images) so imagery keeps true colours. */
+html.light body { filter: invert(0.92) hue-rotate(180deg); background: #fff; }
+html.light canvas, html.light video, html.light img, html.light svg image { filter: invert(1) hue-rotate(180deg); }

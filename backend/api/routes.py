@@ -1,378 +1,354 @@
 """
 OMNIVIS — REST API Routes
-All REST endpoints for the OMNIVIS platform.
 """
-import os
-import uuid
-import time
-from datetime import datetime
-from typing import Optional, List
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, status, Query
-from fastapi.responses import StreamingResponse, JSONResponse
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func
+import asyncio
 import io
-import logging
+import os
+import time
+import uuid
+from collections import Counter
+from pathlib import Path
+from typing import List, Optional
 
-from api.schemas import (
-    SessionCreate, SessionOut, ModelSwitchRequest, HealthResponse,
-    CalibrationRequest, CalibrationResult, TokenResponse, LoginRequest,
-    RegisterRequest, OAuthCallback, UserOut, PipelineConfig,
-    ReportRequest, LiveMetrics,
-)
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from api.auth import (
-    get_current_user, get_optional_user, require_role,
-    hash_password, verify_password, create_access_token,
-    create_refresh_token, generate_api_key, hash_api_key,
-    get_google_user_info, get_github_user_info,
+    create_access_token, create_refresh_token, decode_token, generate_api_key, get_current_user,
+    get_github_user_info, get_google_user_info, get_optional_user, hash_api_key, hash_password,
+    require_role, verify_password,
 )
+from api.schemas import (
+    CalibrationResult, HealthResponse, LoginRequest, ModelSwitchRequest, OAuthCallback,
+    RefreshRequest, RegisterRequest, SessionOut, TokenResponse, UserOut,
+)
+from db.models import Anomaly, Detection, Metric, Session, User, UserRole
+from db.recorder import ensure_guest_user
 from db.session import get_db
-from db.models import User, Session, Detection, Anomaly, Metric, MLModel, UserRole
 
-logger = logging.getLogger(__name__)
 router = APIRouter()
 START_TIME = time.time()
+UPLOAD_DIR = Path(__file__).resolve().parent.parent / "uploads"
+MAX_UPLOAD_MB = int(os.getenv("OMNIVIS_MAX_UPLOAD_MB", "200"))
+ALLOWED_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".mp4", ".webm", ".avi", ".mov", ".mkv"}
 
 
-# ── Auth Endpoints ─────────────────────────────────────────────
+def _registry():
+    from main import registry
+    return registry
+
+
+def _tokens(user: User) -> TokenResponse:
+    role = user.role.value if hasattr(user.role, "value") else str(user.role)
+    return TokenResponse(access_token=create_access_token(str(user.id), role),
+                         refresh_token=create_refresh_token(str(user.id)))
+
+
+# ── Auth ──────────────────────────────────────────────────────
 @router.post("/auth/register", response_model=TokenResponse, tags=["auth"])
 async def register(req: RegisterRequest, db: AsyncSession = Depends(get_db)):
-    """Register a new user."""
-    existing = await db.execute(select(User).where(User.email == req.email))
-    if existing.scalar_one_or_none():
+    email = req.email.strip().lower()
+    if (await db.execute(select(User).where(User.email == email))).scalar_one_or_none():
         raise HTTPException(status_code=400, detail="Email already registered")
-
-    user = User(
-        email=req.email,
-        hashed_password=hash_password(req.password),
-        full_name=req.full_name,
-        role=UserRole.VIEWER,
-    )
+    user = User(email=email, hashed_password=hash_password(req.password), full_name=req.full_name,
+                role=UserRole.VIEWER)
     db.add(user)
     await db.commit()
     await db.refresh(user)
-
-    return TokenResponse(
-        access_token=create_access_token(str(user.id), user.role.value),
-        refresh_token=create_refresh_token(str(user.id)),
-    )
+    return _tokens(user)
 
 
 @router.post("/auth/login", response_model=TokenResponse, tags=["auth"])
 async def login(req: LoginRequest, db: AsyncSession = Depends(get_db)):
-    """Login with email and password."""
-    result = await db.execute(select(User).where(User.email == req.email))
-    user = result.scalar_one_or_none()
-    if not user or not user.hashed_password or not verify_password(req.password, user.hashed_password):
+    user = (await db.execute(select(User).where(User.email == req.email.strip().lower()))).scalar_one_or_none()
+    if not user or not user.is_active or not user.hashed_password or \
+            not verify_password(req.password, user.hashed_password):
         raise HTTPException(status_code=401, detail="Invalid credentials")
+    return _tokens(user)
 
-    return TokenResponse(
-        access_token=create_access_token(str(user.id), user.role.value),
-        refresh_token=create_refresh_token(str(user.id)),
-    )
+
+@router.post("/auth/refresh", response_model=TokenResponse, tags=["auth"])
+async def refresh(req: RefreshRequest, db: AsyncSession = Depends(get_db)):
+    payload = decode_token(req.refresh_token)
+    if payload.type != "refresh":
+        raise HTTPException(status_code=401, detail="Not a refresh token")
+    user = await db.get(User, payload.sub)
+    if not user or not user.is_active:
+        raise HTTPException(status_code=401, detail="User not found or inactive")
+    return _tokens(user)
 
 
 @router.post("/auth/oauth/{provider}", response_model=TokenResponse, tags=["auth"])
 async def oauth_login(provider: str, callback: OAuthCallback, db: AsyncSession = Depends(get_db)):
-    """OAuth2 login (Google/GitHub)."""
     if provider == "google":
-        user_info = await get_google_user_info(callback.code)
-        email = user_info.get("email")
-        name = user_info.get("name")
-        avatar = user_info.get("picture")
-        oauth_id = user_info.get("id")
+        info = await get_google_user_info(callback.code)
+        email, name, avatar, oauth_id = info.get("email"), info.get("name"), info.get("picture"), info.get("id")
     elif provider == "github":
-        user_info = await get_github_user_info(callback.code)
-        email = user_info.get("email")
-        name = user_info.get("login")
-        avatar = user_info.get("avatar_url")
-        oauth_id = str(user_info.get("id"))
+        info = await get_github_user_info(callback.code)
+        email, name, avatar, oauth_id = info.get("email"), info.get("login"), info.get("avatar_url"), str(info.get("id"))
     else:
         raise HTTPException(status_code=400, detail=f"Unsupported provider: {provider}")
-
     if not email:
         raise HTTPException(status_code=400, detail="Could not get email from OAuth provider")
-
-    # Find or create user
-    result = await db.execute(select(User).where(User.email == email))
-    user = result.scalar_one_or_none()
-
+    email = email.lower()
+    user = (await db.execute(select(User).where(User.email == email))).scalar_one_or_none()
     if not user:
-        user = User(
-            email=email,
-            full_name=name,
-            avatar_url=avatar,
-            oauth_provider=provider,
-            oauth_id=oauth_id,
-            role=UserRole.VIEWER,
-        )
+        user = User(email=email, full_name=name, avatar_url=avatar, oauth_provider=provider,
+                    oauth_id=oauth_id, role=UserRole.VIEWER)
         db.add(user)
         await db.commit()
         await db.refresh(user)
-
-    return TokenResponse(
-        access_token=create_access_token(str(user.id), user.role.value),
-        refresh_token=create_refresh_token(str(user.id)),
-    )
+    return _tokens(user)
 
 
 @router.get("/auth/me", response_model=UserOut, tags=["auth"])
 async def get_me(user: User = Depends(get_current_user)):
-    """Get current user info."""
-    return UserOut(
-        id=str(user.id),
-        email=user.email,
-        full_name=user.full_name,
-        role=user.role,
-        tier=user.tier,
-        avatar_url=user.avatar_url,
-        created_at=user.created_at,
-    )
+    return UserOut(id=str(user.id), email=user.email, full_name=user.full_name, role=user.role,
+                   tier=user.tier, avatar_url=user.avatar_url, created_at=user.created_at)
 
 
 @router.post("/auth/api-key", tags=["auth"])
-async def generate_user_api_key(
-    user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-):
-    """Generate a new API key for the user."""
+async def generate_user_api_key(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     api_key = generate_api_key()
-    user.api_key_hash = hash_api_key(api_key)
+    db_user = await db.get(User, user.id)
+    db_user.api_key_hash = hash_api_key(api_key)
     await db.commit()
     return {"api_key": api_key, "message": "Store this key securely — it won't be shown again."}
 
 
-# ── Upload & Session ──────────────────────────────────────────
-@router.post("/upload", tags=["inference"])
-async def upload_media(
-    file: UploadFile = File(...),
-    user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-):
-    """Upload an image or video for batch processing."""
-    allowed_types = ["image/jpeg", "image/png", "image/webp", "video/mp4", "video/webm", "video/avi"]
-    if file.content_type not in allowed_types:
-        raise HTTPException(status_code=400, detail=f"Unsupported file type: {file.content_type}")
-
-    # Save file
-    upload_dir = os.path.join(os.path.dirname(__file__), "..", "uploads")
-    os.makedirs(upload_dir, exist_ok=True)
-    file_id = str(uuid.uuid4())
-    ext = os.path.splitext(file.filename)[1] if file.filename else ".bin"
-    file_path = os.path.join(upload_dir, f"{file_id}{ext}")
-
+# ── Inference ────────────────────────────────────────────────
+async def _read_upload(file: UploadFile) -> bytes:
+    ext = Path(file.filename or "").suffix.lower()
+    if ext not in ALLOWED_EXT:
+        raise HTTPException(status_code=400, detail=f"Unsupported file type '{ext or file.content_type}'")
     content = await file.read()
-    with open(file_path, "wb") as f:
-        f.write(content)
+    if len(content) > MAX_UPLOAD_MB * 1024 * 1024:
+        raise HTTPException(status_code=413, detail=f"File exceeds {MAX_UPLOAD_MB} MB")
+    if not content:
+        raise HTTPException(status_code=400, detail="Empty file")
+    return content
 
-    # Create session
-    source_type = "file_image" if file.content_type.startswith("image") else "file_video"
-    session = Session(
-        user_id=user.id,
-        source_type=source_type,
-        source_url=file_path,
-    )
-    db.add(session)
-    await db.commit()
-    await db.refresh(session)
 
+@router.post("/infer", tags=["inference"])
+async def infer_image(
+    file: UploadFile = File(...),
+    modules: str = Form("detection,segmentation,depth,scene_graph,face"),
+    confidence: float = Form(0.35),
+    variant: Optional[str] = Form(None, alias="model_variant"),
+):
+    """Run the perception pipeline on a single image and return JSON results."""
+    import cv2
+    import numpy as np
+    from pipeline import StreamPipeline
+
+    content = await _read_upload(file)
+    frame = cv2.imdecode(np.frombuffer(content, np.uint8), cv2.IMREAD_COLOR)
+    if frame is None:
+        raise HTTPException(status_code=400, detail="Could not decode image")
+    reg = _registry()
+    if reg.detector is None:
+        raise HTTPException(status_code=503, detail="Models are still loading, retry shortly")
+
+    wanted = {m.strip() for m in modules.split(",") if m.strip()}
+    pipe = StreamPipeline(reg)
+    cfg = {"modules": {m: (m in wanted) for m in pipe.enabled}, "confidence": confidence}
+    if variant:
+        cfg["model_variant"] = variant
+    try:
+        pipe.apply_config(cfg)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    pipe.config["depth_interval"] = 1
+    pipe.config["face_interval"] = 1
+    from main import executor
+    result = await asyncio.get_running_loop().run_in_executor(executor, pipe.process, frame, False)
+    result.pop("reconstruction", None)
+    return result
+
+
+@router.post("/upload", tags=["inference"])
+async def upload_media(file: UploadFile = File(...), user: Optional[User] = Depends(get_optional_user),
+                       db: AsyncSession = Depends(get_db)):
+    """Store an image or video. Creates a session record for authenticated users."""
+    content = await _read_upload(file)
+    UPLOAD_DIR.mkdir(exist_ok=True)
+    file_id = str(uuid.uuid4())
+    ext = Path(file.filename or "").suffix.lower()
+    path = UPLOAD_DIR / f"{file_id}{ext}"
+    path.write_bytes(content)
+    is_image = ext in {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+    out = {"file_id": file_id, "file_type": "image" if is_image else "video",
+           "file_size": len(content), "url": f"/api/upload/{file_id}"}
+    if user:
+        session = Session(user_id=user.id, source_type="file_image" if is_image else "file_video",
+                          source_url=str(path))
+        db.add(session)
+        await db.commit()
+        out["session_id"] = session.id
+    return out
+
+
+@router.get("/upload/{file_id}", tags=["inference"])
+async def get_uploaded_file(file_id: str):
+    try:
+        uuid.UUID(file_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid file id")
+    for path in UPLOAD_DIR.glob(f"{file_id}.*"):
+        return FileResponse(path)
+    raise HTTPException(status_code=404, detail="File not found")
+
+
+# ── Sessions & reports ───────────────────────────────────────
+@router.get("/sessions", response_model=List[SessionOut], tags=["sessions"])
+async def list_sessions(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+                        limit: int = Query(default=20, le=100), offset: int = 0):
+    rows = (await db.execute(select(Session).where(Session.user_id == user.id)
+                             .order_by(Session.started_at.desc()).offset(offset).limit(limit))).scalars().all()
+    return [SessionOut(id=str(s.id), source_type=s.source_type, started_at=s.started_at, ended_at=s.ended_at,
+                       frame_count=s.frame_count or 0, total_detections=s.total_detections or 0,
+                       avg_fps=s.avg_fps, active_modules=s.active_modules or []) for s in rows]
+
+
+async def _session_for(session_id: str, user: Optional[User], db: AsyncSession) -> Session:
+    session = await db.get(Session, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    guest_id = await ensure_guest_user()
+    if session.user_id != guest_id and (user is None or user.id != session.user_id):
+        raise HTTPException(status_code=403, detail="Not your session")
+    return session
+
+
+@router.get("/session/{session_id}/summary", tags=["sessions"])
+async def session_summary(session_id: str, user: Optional[User] = Depends(get_optional_user),
+                          db: AsyncSession = Depends(get_db)):
+    s = await _session_for(session_id, user, db)
+    classes = (await db.execute(select(Detection.class_name, func.count()).where(Detection.session_id == s.id)
+                                .group_by(Detection.class_name))).all()
+    anomalies = (await db.execute(select(Anomaly.anomaly_type, func.count()).where(Anomaly.session_id == s.id)
+                                  .group_by(Anomaly.anomaly_type))).all()
     return {
-        "session_id": str(session.id),
-        "file_id": file_id,
-        "file_type": file.content_type,
-        "file_size": len(content),
-        "message": "File uploaded. Connect to /ws/stream to start processing.",
+        "id": s.id, "source_type": s.source_type.value, "started_at": s.started_at, "ended_at": s.ended_at,
+        "frame_count": s.frame_count or 0, "total_detections": s.total_detections or 0,
+        "avg_fps": s.avg_fps, "active_modules": s.active_modules or [],
+        "class_counts": {c: n for c, n in classes}, "anomaly_counts": {a: n for a, n in anomalies},
     }
 
 
-@router.get("/sessions", response_model=List[SessionOut], tags=["sessions"])
-async def list_sessions(
-    user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-    limit: int = Query(default=20, le=100),
-    offset: int = 0,
-):
-    """List all inference sessions for current user."""
-    result = await db.execute(
-        select(Session)
-        .where(Session.user_id == user.id)
-        .order_by(Session.started_at.desc())
-        .offset(offset)
-        .limit(limit)
-    )
-    sessions = result.scalars().all()
-    return [
-        SessionOut(
-            id=str(s.id),
-            source_type=s.source_type,
-            started_at=s.started_at,
-            ended_at=s.ended_at,
-            frame_count=s.frame_count or 0,
-            total_detections=s.total_detections or 0,
-            avg_fps=s.avg_fps,
-            active_modules=s.active_modules or [],
-        )
-        for s in sessions
-    ]
-
-
 @router.get("/session/{session_id}/report", tags=["sessions"])
-async def download_report(
-    session_id: str,
-    user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-):
-    """Generate and download a PDF report for a session."""
+async def download_report(session_id: str, user: Optional[User] = Depends(get_optional_user),
+                          db: AsyncSession = Depends(get_db)):
+    """Generate a PDF report for a session (guest live sessions are accessible by id)."""
     from utils.reporter import ReportGenerator
 
-    result = await db.execute(
-        select(Session).where(Session.id == session_id, Session.user_id == user.id)
-    )
-    session = result.scalar_one_or_none()
-    if not session:
-        raise HTTPException(status_code=404, detail="Session not found")
-
-    # Get detections and anomalies
-    det_result = await db.execute(
-        select(Detection).where(Detection.session_id == session_id).limit(1000)
-    )
-    detections = [
-        {"class_name": d.class_name, "confidence": d.confidence, "frame_id": d.frame_id}
-        for d in det_result.scalars().all()
-    ]
-
-    anom_result = await db.execute(
-        select(Anomaly).where(Anomaly.session_id == session_id)
-    )
-    anomalies = [
-        {"timestamp": str(a.timestamp), "anomaly_type": a.anomaly_type,
-         "severity": a.severity.value if a.severity else "green", "score": a.score,
-         "description": a.description}
-        for a in anom_result.scalars().all()
-    ]
-
-    met_result = await db.execute(
-        select(Metric).where(Metric.session_id == session_id).limit(500)
-    )
-    metrics = [
-        {"fps": m.fps, "inference_ms": m.inference_ms, "gpu_util": m.gpu_util}
-        for m in met_result.scalars().all()
-    ]
-
-    reporter = ReportGenerator()
-    pdf_bytes = reporter.generate_report(
+    s = await _session_for(session_id, user, db)
+    dets = (await db.execute(select(Detection).where(Detection.session_id == s.id).limit(5000))).scalars().all()
+    anoms = (await db.execute(select(Anomaly).where(Anomaly.session_id == s.id)
+                              .order_by(Anomaly.timestamp))).scalars().all()
+    mets = (await db.execute(select(Metric).where(Metric.session_id == s.id)
+                             .order_by(Metric.timestamp).limit(2000))).scalars().all()
+    pdf = ReportGenerator().generate_report(
         session_data={
-            "id": str(session.id),
-            "source_type": session.source_type.value if session.source_type else "unknown",
-            "started_at": str(session.started_at),
-            "ended_at": str(session.ended_at) if session.ended_at else "In Progress",
-            "frame_count": session.frame_count or 0,
-            "avg_fps": session.avg_fps or 0,
-            "active_modules": session.active_modules or [],
+            "id": s.id,
+            "source_type": s.source_type.value if s.source_type else "unknown",
+            "started_at": s.started_at.strftime("%Y-%m-%d %H:%M:%S UTC") if s.started_at else "-",
+            "ended_at": s.ended_at.strftime("%Y-%m-%d %H:%M:%S UTC") if s.ended_at else "In progress",
+            "frame_count": s.frame_count or 0,
+            "avg_fps": s.avg_fps or 0,
+            "active_modules": s.active_modules or [],
         },
-        detections=detections,
-        anomalies=anomalies,
-        metrics=metrics,
+        detections=[{"class_name": d.class_name, "confidence": d.confidence, "frame_id": d.frame_id} for d in dets],
+        anomalies=[{"timestamp": a.timestamp.strftime("%H:%M:%S") if a.timestamp else "", "anomaly_type": a.anomaly_type,
+                    "severity": a.severity.value if a.severity else "green", "score": a.score,
+                    "description": a.description or ""} for a in anoms],
+        metrics=[{"fps": m.fps or 0, "inference_ms": m.inference_ms or 0, "gpu_util": m.gpu_util or 0,
+                  "cpu_util": m.cpu_util or 0} for m in mets],
     )
-
-    return StreamingResponse(
-        io.BytesIO(pdf_bytes),
-        media_type="application/pdf",
-        headers={"Content-Disposition": f"attachment; filename=omnivis_report_{session_id[:8]}.pdf"}
-    )
+    return StreamingResponse(io.BytesIO(pdf), media_type="application/pdf", headers={
+        "Content-Disposition": f'attachment; filename="omnivis_report_{session_id[:8]}.pdf"'})
 
 
-# ── Model Management ─────────────────────────────────────────
+# ── Models & system ──────────────────────────────────────────
+@router.get("/modules", tags=["system"])
+async def modules_status():
+    return _registry().status()
+
+
 @router.post("/model/switch", tags=["models"])
-async def switch_model(
-    req: ModelSwitchRequest,
-    user: User = Depends(require_role(UserRole.ANALYST, UserRole.ADMIN)),
-):
-    """Hot-swap a detection/segmentation/etc model."""
-    from main import pipeline_manager
-    try:
-        pipeline_manager.switch_model(req.module.value, req.model_name, req.variant)
-        return {"status": "success", "message": f"Switched {req.module} to {req.model_name}"}
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+async def switch_model(req: ModelSwitchRequest, user: User = Depends(require_role(UserRole.ANALYST, UserRole.ADMIN))):
+    """Pre-load a detection model so streams can switch to it instantly."""
+    if req.module.value != "detection":
+        raise HTTPException(status_code=400, detail=f"Model switching is not supported for '{req.module.value}'")
+    variant = req.variant or req.model_name
+    if variant not in _registry().available_models():
+        raise HTTPException(status_code=400, detail=f"Model '{variant}' is not available on this server")
+    _registry().pool.load_async(variant)
+    return {"status": "loading", "model": variant}
 
 
-# ── Metrics ──────────────────────────────────────────────────
-@router.get("/metrics/live", tags=["metrics"])
-async def get_live_metrics():
-    """Get live system metrics in Prometheus format."""
-    try:
-        import psutil
-        cpu = psutil.cpu_percent()
-        ram = psutil.virtual_memory()
-    except ImportError:
-        cpu = 0.0
-        ram = type('obj', (object,), {'used': 0, 'total': 1, 'percent': 0})()
-
-    gpu_util = 0.0
-    gpu_mem = 0.0
-    try:
-        import torch
-        if torch.cuda.is_available():
-            gpu_util = 50.0  # Would use pynvml in production
-            gpu_mem = torch.cuda.memory_allocated() / 1024 / 1024
-    except ImportError:
-        pass
-
-    metrics_text = f"""# HELP omnivis_cpu_usage CPU usage percentage
-# TYPE omnivis_cpu_usage gauge
-omnivis_cpu_usage {cpu}
-# HELP omnivis_ram_usage RAM usage in MB
-# TYPE omnivis_ram_usage gauge
-omnivis_ram_usage {ram.used / 1024 / 1024:.1f}
-# HELP omnivis_gpu_utilization GPU utilization percentage
-# TYPE omnivis_gpu_utilization gauge
-omnivis_gpu_utilization {gpu_util}
-# HELP omnivis_gpu_memory GPU memory in MB
-# TYPE omnivis_gpu_memory gauge
-omnivis_gpu_memory {gpu_mem:.1f}
-# HELP omnivis_uptime_seconds Uptime in seconds
-# TYPE omnivis_uptime_seconds counter
-omnivis_uptime_seconds {time.time() - START_TIME:.0f}
-"""
-    from fastapi.responses import PlainTextResponse
-    return PlainTextResponse(metrics_text, media_type="text/plain")
+@router.get("/metrics/live", tags=["metrics"], response_class=PlainTextResponse)
+async def live_metrics():
+    """System metrics in Prometheus text exposition format."""
+    from main import active_streams
+    from pipeline import system_metrics
+    m = system_metrics()
+    lines = []
+    for name, help_, value, kind in [
+        ("omnivis_cpu_usage_percent", "CPU usage", m["cpu_percent"], "gauge"),
+        ("omnivis_memory_usage_percent", "RAM usage", m["memory_percent"], "gauge"),
+        ("omnivis_gpu_utilization_percent", "GPU utilisation", m["gpu_util"], "gauge"),
+        ("omnivis_gpu_memory_mb", "GPU memory allocated", m["gpu_memory_mb"], "gauge"),
+        ("omnivis_active_streams", "Connected WebSocket streams", active_streams, "gauge"),
+        ("omnivis_uptime_seconds", "Process uptime", round(time.time() - START_TIME), "counter"),
+    ]:
+        lines += [f"# HELP {name} {help_}", f"# TYPE {name} {kind}", f"{name} {value}"]
+    return PlainTextResponse("\n".join(lines) + "\n")
 
 
-# ── Calibration ───────────────────────────────────────────────
 @router.post("/calibrate", response_model=CalibrationResult, tags=["calibration"])
 async def calibrate_camera(
-    req: CalibrationRequest,
-    user: User = Depends(require_role(UserRole.ANALYST, UserRole.ADMIN)),
+    files: List[UploadFile] = File(..., description="At least 5 photos of a chessboard pattern"),
+    pattern_cols: int = Form(9),
+    pattern_rows: int = Form(6),
+    square_size_mm: float = Form(25.0),
 ):
-    """Start camera calibration process."""
-    return CalibrationResult(
-        success=True,
-        message="Calibration endpoint ready. Send calibration frames via WebSocket.",
-    )
+    """Intrinsic camera calibration from chessboard images (inner-corner counts)."""
+    import cv2
+    import numpy as np
+    from utils.calibration import CameraCalibrator
+
+    calib = CameraCalibrator((pattern_cols, pattern_rows), square_size_mm)
+    found = 0
+    for f in files:
+        img = cv2.imdecode(np.frombuffer(await _read_upload(f), np.uint8), cv2.IMREAD_COLOR)
+        if img is not None and calib.add_frame(img)[0]:
+            found += 1
+    result = await asyncio.get_running_loop().run_in_executor(None, calib.calibrate)
+    if not result.get("success"):
+        return CalibrationResult(success=False, message=f"{result['message']} (pattern found in {found}/{len(files)} images)")
+    return CalibrationResult(success=True, rms_error=result["rms_error"], camera_matrix=result["camera_matrix"],
+                             distortion_coeffs=result["distortion_coeffs"], message=result["message"])
 
 
-# ── Health Check ──────────────────────────────────────────────
 @router.get("/health", response_model=HealthResponse, tags=["system"])
 async def health_check():
-    """System health check."""
-    gpu_available = False
+    from main import VERSION, active_streams
+    reg = _registry()
+    st = reg.status()
     gpu_name = None
-    try:
+    if reg.is_gpu:
         import torch
-        gpu_available = torch.cuda.is_available()
-        if gpu_available:
-            gpu_name = torch.cuda.get_device_name(0)
-    except ImportError:
-        pass
-
+        gpu_name = torch.cuda.get_device_name(0)
+    ready = [k for k, v in st["modules"].items() if v["state"] == "ready"]
     return HealthResponse(
-        status="healthy",
-        version="1.0.0",
-        gpu_available=gpu_available,
+        status="healthy" if reg.detector is not None else "starting",
+        version=VERSION,
+        gpu_available=reg.is_gpu,
         gpu_name=gpu_name,
+        active_sessions=active_streams,
         uptime_seconds=round(time.time() - START_TIME, 1),
-        modules_loaded=["detection", "segmentation", "face", "optical_flow",
-                        "depth", "reconstruction", "tracking", "scene_graph",
-                        "trajectory", "anomaly", "gait", "action", "gan"],
+        modules_loaded=ready,
     )

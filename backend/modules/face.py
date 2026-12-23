@@ -1,249 +1,111 @@
 """
-OMNIVIS — Face Analysis Pipeline
-Detection (RetinaFace) + Recognition (ArcFace) + Attributes (Age/Gender/Emotion)
+OMNIVIS — Face Detection
+OpenCV YuNet (CNN face detector with 5 landmarks) with a Haar-cascade fallback.
+Faces are optionally blurred for privacy-preserving output.
 """
+import logging
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List
+
 import cv2
 import numpy as np
-import time
-import logging
-from typing import Dict, Any, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
+MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
+YUNET_FILE = MODELS_DIR / "face_detection_yunet_2023mar.onnx"
+YUNET_URL = ("https://github.com/opencv/opencv_zoo/raw/main/models/"
+             "face_detection_yunet/face_detection_yunet_2023mar.onnx")
+LANDMARK_NAMES = ["right_eye", "left_eye", "nose", "right_mouth", "left_mouth"]
+
 
 class FaceAnalyzer:
-    """Complete face analysis pipeline."""
-
-    EMOTIONS = ["angry", "disgust", "fear", "happy", "sad", "surprise", "neutral"]
-
-    def __init__(self, device: str = "auto"):
-        self.device = device
-        self.detector = None
-        self.recognizer = None
+    def __init__(self, score_threshold: float = 0.7):
+        self.score_threshold = score_threshold
+        self._lock = threading.Lock()
         self.detector_type = "none"
-        self.loaded = False
-        self._load_models()
+        self._yunet = None
+        self._haar = None
+        self._load()
 
-    def _load_models(self):
-        """Load face detection and recognition models."""
-        # Try InsightFace first
-        try:
-            from insightface.app import FaceAnalysis
-            self.detector = FaceAnalysis(
-                name="buffalo_l",
-                providers=["CUDAExecutionProvider", "CPUExecutionProvider"]
-            )
-            self.detector.prepare(ctx_id=0, det_size=(640, 640))
-            self.detector_type = "insightface"
-            self.loaded = True
-            logger.info("InsightFace loaded successfully")
-            return
-        except Exception as e:
-            logger.warning(f"InsightFace not available: {e}")
+    def _load(self) -> None:
+        if not YUNET_FILE.exists():
+            try:
+                import urllib.request
+                MODELS_DIR.mkdir(parents=True, exist_ok=True)
+                urllib.request.urlretrieve(YUNET_URL, YUNET_FILE)
+            except Exception as exc:
+                logger.warning("Could not download YuNet model: %s", exc)
+        if YUNET_FILE.exists() and hasattr(cv2, "FaceDetectorYN"):
+            try:
+                self._yunet = cv2.FaceDetectorYN.create(str(YUNET_FILE), "", (320, 320),
+                                                        self.score_threshold, 0.3, 5000)
+                self.detector_type = "YuNet"
+                logger.info("Face detector: YuNet")
+                return
+            except Exception as exc:
+                logger.warning("YuNet init failed: %s", exc)
+        cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+        if cascade.empty():
+            raise RuntimeError("No face detector available")
+        self._haar = cascade
+        self.detector_type = "Haar cascade"
+        logger.info("Face detector: Haar cascade (fallback)")
 
-        # Try MediaPipe face detection
-        try:
-            import mediapipe as mp
-            self.mp_face = mp.solutions.face_detection
-            self.mp_mesh = mp.solutions.face_mesh
-            self.detector = self.mp_face.FaceDetection(
-                model_selection=1, min_detection_confidence=0.5
-            )
-            self.face_mesh = self.mp_mesh.FaceMesh(
-                max_num_faces=10, min_detection_confidence=0.5
-            )
-            self.detector_type = "mediapipe"
-            self.loaded = True
-            logger.info("MediaPipe face detection loaded")
-            return
-        except Exception as e:
-            logger.warning(f"MediaPipe not available: {e}")
-
-        # OpenCV Haar cascade fallback
-        try:
-            cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-            self.detector = cv2.CascadeClassifier(cascade_path)
-            if not self.detector.empty():
-                self.detector_type = "haar"
-                self.loaded = True
-                logger.info("OpenCV Haar cascade loaded for face detection")
-            else:
-                self.loaded = False
-        except Exception:
-            self.loaded = False
-            logger.warning("No face detection model available")
-
-    def analyze(self, frame: np.ndarray) -> Dict[str, Any]:
-        """Run full face analysis pipeline."""
+    def analyze(self, frame: np.ndarray, max_side: int = 640) -> Dict[str, Any]:
         start = time.perf_counter()
-
-        if self.detector_type == "insightface":
-            faces = self._analyze_insightface(frame)
-        elif self.detector_type == "mediapipe":
-            faces = self._analyze_mediapipe(frame)
-        elif self.detector_type == "haar":
-            faces = self._analyze_haar(frame)
-        else:
-            faces = self._simulate(frame)
-
+        h, w = frame.shape[:2]
+        scale = min(1.0, max_side / float(max(h, w)))
+        small = cv2.resize(frame, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA) \
+            if scale < 1.0 else frame
+        faces = self._run_yunet(small) if self._yunet is not None else self._run_haar(small)
+        if scale < 1.0:
+            inv = 1.0 / scale
+            for f in faces:
+                f["bbox"] = {k: round(v * inv, 1) for k, v in f["bbox"].items()}
+                f["landmarks"] = [[round(x * inv, 1), round(y * inv, 1)] for x, y in f["landmarks"]]
         return {
             "faces": faces,
             "face_count": len(faces),
             "detector": self.detector_type,
-            "inference_ms": (time.perf_counter() - start) * 1000,
+            "inference_ms": round((time.perf_counter() - start) * 1000, 1),
         }
 
-    def _analyze_insightface(self, frame: np.ndarray) -> List[Dict]:
-        """Analysis using InsightFace."""
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        results = self.detector.get(rgb)
-        faces = []
-        for face in results:
-            bbox = face.bbox.astype(int)
-            data = {
-                "bbox": {
-                    "x1": int(bbox[0]), "y1": int(bbox[1]),
-                    "x2": int(bbox[2]), "y2": int(bbox[3]),
-                },
-                "confidence": round(float(face.det_score), 4),
-                "landmarks": face.kps.tolist() if face.kps is not None else [],
-            }
-            if hasattr(face, "age"):
-                data["age"] = int(face.age)
-            if hasattr(face, "gender"):
-                data["gender"] = "male" if face.gender == 1 else "female"
-            if hasattr(face, "embedding") and face.embedding is not None:
-                data["embedding_dim"] = len(face.embedding)
-            faces.append(data)
-        return faces
-
-    def _analyze_mediapipe(self, frame: np.ndarray) -> List[Dict]:
-        """Analysis using MediaPipe."""
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    def _run_yunet(self, frame: np.ndarray) -> List[Dict]:
         h, w = frame.shape[:2]
-        results = self.detector.process(rgb)
+        with self._lock:
+            self._yunet.setInputSize((w, h))
+            _, raw = self._yunet.detect(frame)
         faces = []
-
-        if results.detections:
-            for detection in results.detections:
-                bbox = detection.location_data.relative_bounding_box
-                x1 = int(bbox.xmin * w)
-                y1 = int(bbox.ymin * h)
-                x2 = int((bbox.xmin + bbox.width) * w)
-                y2 = int((bbox.ymin + bbox.height) * h)
-
-                # Extract keypoints
-                landmarks = []
-                for kp in detection.location_data.relative_keypoints:
-                    landmarks.append([kp.x * w, kp.y * h])
-
-                faces.append({
-                    "bbox": {"x1": x1, "y1": y1, "x2": x2, "y2": y2},
-                    "confidence": round(float(detection.score[0]), 4),
-                    "landmarks": landmarks,
-                    "age": self._estimate_age_simple(frame[max(0,y1):y2, max(0,x1):x2]),
-                    "gender": "unknown",
-                    "emotion": self._estimate_emotion_simple(frame[max(0,y1):y2, max(0,x1):x2]),
-                })
-        return faces
-
-    def _analyze_haar(self, frame: np.ndarray) -> List[Dict]:
-        """Analysis using OpenCV Haar cascade."""
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        detections = self.detector.detectMultiScale(
-            gray, scaleFactor=1.1, minNeighbors=5, minSize=(30, 30)
-        )
-        faces = []
-        for (x, y, w, h) in detections:
-            face_roi = frame[y:y + h, x:x + w]
+        if raw is None:
+            return faces
+        for f in raw:
+            x, y, fw, fh = f[:4]
             faces.append({
-                "bbox": {"x1": int(x), "y1": int(y),
-                         "x2": int(x + w), "y2": int(y + h)},
-                "confidence": 0.85,
-                "landmarks": [],
-                "age": self._estimate_age_simple(face_roi),
-                "gender": "unknown",
-                "emotion": self._estimate_emotion_simple(face_roi),
+                "bbox": {"x1": round(float(max(x, 0)), 1), "y1": round(float(max(y, 0)), 1),
+                         "x2": round(float(min(x + fw, w)), 1), "y2": round(float(min(y + fh, h)), 1)},
+                "confidence": round(float(f[14]), 3),
+                "landmarks": [[round(float(f[4 + 2 * i]), 1), round(float(f[5 + 2 * i]), 1)] for i in range(5)],
             })
         return faces
 
-    def _simulate(self, frame: np.ndarray) -> List[Dict]:
-        """Simulate face detection."""
-        h, w = frame.shape[:2]
-        # Detect skin-colored regions as face candidates
-        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-        lower_skin = np.array([0, 20, 70], dtype=np.uint8)
-        upper_skin = np.array([20, 255, 255], dtype=np.uint8)
-        mask = cv2.inRange(hsv, lower_skin, upper_skin)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5)))
-
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        faces = []
-        for c in sorted(contours, key=cv2.contourArea, reverse=True)[:5]:
-            area = cv2.contourArea(c)
-            if area < w * h * 0.005:
-                continue
-            x, y, cw, ch = cv2.boundingRect(c)
-            aspect = cw / max(ch, 1)
-            if 0.5 < aspect < 1.5:  # Face-like aspect ratio
-                faces.append({
-                    "bbox": {"x1": x, "y1": y, "x2": x + cw, "y2": y + ch},
-                    "confidence": round(0.6 + np.random.random() * 0.3, 4),
-                    "landmarks": [],
-                    "age": np.random.randint(15, 65),
-                    "gender": np.random.choice(["male", "female"]),
-                    "emotion": np.random.choice(self.EMOTIONS),
-                })
-        return faces
+    def _run_haar(self, frame: np.ndarray) -> List[Dict]:
+        gray = cv2.equalizeHist(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
+        with self._lock:
+            rects = self._haar.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=6, minSize=(36, 36))
+        return [{"bbox": {"x1": float(x), "y1": float(y), "x2": float(x + w), "y2": float(y + h)},
+                 "confidence": None, "landmarks": []} for (x, y, w, h) in rects]
 
     @staticmethod
-    def _estimate_age_simple(face_roi: np.ndarray) -> int:
-        """Simple age estimation based on image statistics."""
-        if face_roi.size == 0:
-            return 30
-        gray = cv2.cvtColor(face_roi, cv2.COLOR_BGR2GRAY) if len(face_roi.shape) == 3 else face_roi
-        wrinkle_score = cv2.Laplacian(gray, cv2.CV_64F).var()
-        age = int(np.clip(20 + wrinkle_score * 0.01, 5, 80))
-        return age
-
-    @staticmethod
-    def _estimate_emotion_simple(face_roi: np.ndarray) -> str:
-        """Simple emotion estimation based on brightness."""
-        if face_roi.size == 0:
-            return "neutral"
-        mean_val = np.mean(face_roi)
-        if mean_val > 150:
-            return "happy"
-        elif mean_val < 80:
-            return "sad"
-        return "neutral"
-
-    def draw_faces(self, frame: np.ndarray, faces: List[Dict]) -> np.ndarray:
-        """Annotate frame with face analysis results."""
-        annotated = frame.copy()
-        for face in faces:
-            bbox = face["bbox"]
-            x1, y1 = int(bbox["x1"]), int(bbox["y1"])
-            x2, y2 = int(bbox["x2"]), int(bbox["y2"])
-
-            # Face box
-            cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 255, 0), 2)
-
-            # Landmarks
-            for lm in face.get("landmarks", []):
-                cv2.circle(annotated, (int(lm[0]), int(lm[1])), 3, (0, 0, 255), -1)
-
-            # Labels
-            labels = []
-            if "age" in face:
-                labels.append(f"Age:{face['age']}")
-            if "gender" in face and face["gender"] != "unknown":
-                labels.append(face["gender"])
-            if "emotion" in face:
-                labels.append(face["emotion"])
-
-            label = " | ".join(labels)
-            cv2.putText(annotated, label, (x1, y1 - 10),
-                       cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1, cv2.LINE_AA)
-
-        return annotated
+    def blur_faces(frame: np.ndarray, faces: List[Dict]) -> np.ndarray:
+        out = frame.copy()
+        for f in faces:
+            b = f["bbox"]
+            x1, y1, x2, y2 = int(b["x1"]), int(b["y1"]), int(b["x2"]), int(b["y2"])
+            if x2 - x1 > 4 and y2 - y1 > 4:
+                roi = out[y1:y2, x1:x2]
+                k = max(15, ((x2 - x1) // 3) | 1)
+                out[y1:y2, x1:x2] = cv2.GaussianBlur(roi, (k, k), 0)
+        return out

@@ -1,30 +1,115 @@
 {
   "app": {
-    "title": "OMNIVIS — सर्वदर्शी दृष्टि बुद्धिमत्ता प्रणाली",
     "subtitle": "दृष्टि बुद्धिमत्ता",
-    "connected": "जुड़ा हुआ",
-    "disconnected": "डिस्कनेक्ट"
+    "connected": "कनेक्टेड",
+    "disconnected": "डिस्कनेक्टेड",
+    "live": "लाइव"
   },
-  "modules": {
-    "detection": "वस्तु पहचान",
-    "segmentation": "विभाजन",
-    "face": "चेहरा विश्लेषण",
-    "optical_flow": "ऑप्टिकल फ्लो",
-    "depth": "गहराई अनुमान",
-    "reconstruction": "3D पुनर्निर्माण",
-    "tracking": "बहु-वस्तु ट्रैकिंग",
-    "scene_graph": "दृश्य ग्राफ",
-    "trajectory": "प्रक्षेपवक्र भविष्यवाणी",
-    "anomaly": "विसंगति पहचान",
-    "gait": "चाल विश्लेषण",
-    "action": "क्रिया पहचान"
+  "header": {
+    "fps": "FPS",
+    "latency": "मि.से",
+    "objects": "वस्तु",
+    "report": "सत्र रिपोर्ट डाउनलोड करें (PDF)",
+    "record": "वीडियो रिकॉर्ड करें",
+    "stopRecord": "रिकॉर्डिंग रोकें",
+    "theme": "थीम बदलें"
   },
   "controls": {
+    "title": "नियंत्रण",
     "source": "इनपुट स्रोत",
-    "model": "पहचान मॉडल",
+    "webcam": "वेबकैम (लाइव)",
+    "file": "छवि / वीडियो फ़ाइल",
+    "stream": "स्ट्रीम URL (RTSP · HTTP · YouTube)",
+    "start": "विश्लेषण शुरू करें",
+    "stop": "रोकें",
+    "streamPlaceholder": "rtsp://…, http://…/video.mp4 या YouTube लिंक",
+    "model": "डिटेक्शन मॉडल",
+    "thresholds": "सीमाएँ",
     "confidence": "विश्वास",
     "nms": "NMS IoU",
+    "privacy": "गोपनीयता: चेहरे धुंधले करें",
     "modules": "मॉड्यूल",
-    "thresholds": "दहलीज"
+    "dropFile": "फ़ाइल यहाँ छोड़ें या अपलोड करने के लिए क्लिक करें",
+    "fileTypes": "JPG · PNG · WebP · MP4 · WebM · MOV",
+    "reset": "ट्रैकिंग रीसेट करें"
+  },
+  "modules": {
+    "detection": "डिटेक्शन",
+    "segmentation": "सेगमेंटेशन",
+    "face": "चेहरे",
+    "optical_flow": "ऑप्टिकल फ़्लो",
+    "depth": "गहराई",
+    "reconstruction": "3D पुनर्निर्माण",
+    "tracking": "ट्रैकिंग",
+    "scene_graph": "दृश्य ग्राफ़",
+    "trajectory": "पथ पूर्वानुमान",
+    "anomaly": "विसंगति",
+    "gait": "मुद्रा और चाल"
+  },
+  "desc": {
+    "detection": "YOLOv8 · 80 COCO वर्ग",
+    "segmentation": "YOLOv8-seg इंस्टेंस मास्क",
+    "face": "YuNet फेस डिटेक्टर",
+    "optical_flow": "घना गति क्षेत्र",
+    "depth": "MiDaS गहराई अनुमान",
+    "reconstruction": "गहराई से पॉइंट क्लाउड",
+    "tracking": "ByteTrack + Kalman",
+    "scene_graph": "वस्तु संबंध",
+    "trajectory": "गति पूर्वानुमान",
+    "anomaly": "नियम + IsolationForest/SVM",
+    "gait": "YOLOv8-pose · मुद्रा"
+  },
+  "analytics": {
+    "title": "विश्लेषण",
+    "resources": "सिस्टम संसाधन",
+    "cpu": "CPU",
+    "ram": "RAM",
+    "gpu": "GPU",
+    "latency": "विलंब",
+    "timings": "पाइपलाइन समय",
+    "sceneGraph": "दृश्य ग्राफ़"
+  },
+  "alerts": {
+    "normal": "सामान्य",
+    "suspicious": "संदिग्ध",
+    "anomaly": "विसंगति",
+    "normalDesc": "कोई विसंगति नहीं",
+    "suspiciousDesc": "संभावित विसंगति",
+    "anomalyDesc": "विसंगति की पुष्टि — ध्यान दें",
+    "history": "अलर्ट इतिहास",
+    "clear": "साफ़ करें",
+    "learning": "दृश्य आधार रेखा सीख रहा है"
+  },
+  "metrics": {
+    "fps": "थ्रूपुट (FPS)",
+    "latency": "विलंब",
+    "detections": "डिटेक्शन",
+    "tracks": "सक्रिय ट्रैक"
+  },
+  "panels": {
+    "detection": "वस्तु डिटेक्शन",
+    "segmentation": "इंस्टेंस सेगमेंटेशन",
+    "tracking": "ट्रैकिंग और पथ",
+    "depth": "गहराई अनुमान",
+    "flow": "ऑप्टिकल फ़्लो",
+    "face": "चेहरा डिटेक्शन",
+    "gait": "मुद्रा और चाल",
+    "3d": "3D पॉइंट क्लाउड",
+    "scene_graph": "दृश्य ग्राफ़"
+  },
+  "panel": {
+    "waiting": "शुरू करने के लिए स्रोत चुनें",
+    "disabled": "मॉड्यूल बंद है",
+    "enable": "चालू करें",
+    "loading": "मॉडल लोड हो रहा है…",
+    "noPoints": "गहराई गणना के बाद पॉइंट क्लाउड दिखेगा",
+    "noNodes": "कोई वस्तु नहीं",
+    "labels": "लेबल",
+    "screenshot": "स्क्रीनशॉट",
+    "fullscreen": "पूर्ण स्क्रीन"
+  },
+  "strip": {
+    "detections": "डिटेक्शन",
+    "none": "कोई डिटेक्शन नहीं"
   }
 }

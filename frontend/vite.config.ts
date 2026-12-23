@@ -18,6 +18,16 @@ export default defineConfig({
   },
   build: {
     outDir: 'dist',
-    sourcemap: true,
+    sourcemap: false,
+    chunkSizeWarningLimit: 900,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          three: ['three', '@react-three/fiber', '@react-three/drei'],
+          charts: ['recharts'],
+          vendor: ['react', 'react-dom', 'zustand', 'i18next', 'react-i18next', 'react-hot-toast'],
+        },
+      },
+    },
   },
 })

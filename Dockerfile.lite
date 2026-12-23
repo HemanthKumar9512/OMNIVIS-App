@@ -1,0 +1,62 @@
+# OMNIVIS: lightweight image (ONNX Runtime, no PyTorch at runtime).
+# Fits 512 MB / 0.1 CPU free tiers (Render, Koyeb, …).
+#   docker build -f Dockerfile.lite -t omnivis-lite .
+#   docker run -p 10000:10000 omnivis-lite
+
+ARG IMGSZ=320
+
+# ── Stage 1: React UI ────────────────────────────────────────
+FROM node:20-slim AS ui
+WORKDIR /ui
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY frontend/ ./
+RUN npm run build
+
+# ── Stage 2: export models to ONNX (build-time only) ─────────
+FROM python:3.10-slim AS models
+ARG IMGSZ
+RUN apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+ENV PIP_NO_CACHE_DIR=1 YOLO_CONFIG_DIR=/tmp/Ultralytics
+RUN pip install --upgrade pip \
+ && pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple \
+ && pip install "ultralytics>=8.1" "onnx>=1.15,<1.18" "onnxslim>=0.1.31" timm onnxruntime
+WORKDIR /src
+COPY backend/ backend/
+COPY deploy/ deploy/
+RUN python deploy/export_onnx.py --imgsz ${IMGSZ} --out /models \
+ && python -c "import urllib.request; urllib.request.urlretrieve('https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx', '/models/face_detection_yunet_2023mar.onnx')" \
+ && ls -la /models
+
+# ── Stage 3: runtime ─────────────────────────────────────────
+FROM python:3.10-slim
+ARG IMGSZ
+RUN apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 ffmpeg curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -m -u 1000 user
+ENV HOME=/home/user \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    MALLOC_ARENA_MAX=2 \
+    OMNIVIS_RUNTIME=onnx \
+    OMNIVIS_IMGSZ=${IMGSZ} \
+    OMNIVIS_ORT_THREADS=1 \
+    OMNIVIS_DEFAULT_MODULES=detection,tracking,trajectory,scene_graph,anomaly,optical_flow,face \
+    OMNIVIS_DEPTH_INTERVAL=6 \
+    OMNIVIS_FACE_INTERVAL=3 \
+    OMNIVIS_ALLOW_PRIVATE_URLS=0 \
+    OMNIVIS_MAX_UPLOAD_MB=50 \
+    PORT=10000
+WORKDIR /home/user/app
+COPY backend/requirements-lite.txt backend/requirements-lite.txt
+RUN pip install --upgrade pip && pip install -r backend/requirements-lite.txt
+COPY --chown=user backend/ backend/
+COPY --from=models --chown=user /models/ backend/models/
+COPY --from=ui --chown=user /ui/dist frontend/dist
+USER user
+WORKDIR /home/user/app/backend
+EXPOSE 10000
+HEALTHCHECK --interval=30s --timeout=10s --start-period=90s \
+    CMD curl -fs http://localhost:${PORT}/api/health || exit 1
+CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT} --ws-max-size 16777216 --proxy-headers --forwarded-allow-ips='*'"]

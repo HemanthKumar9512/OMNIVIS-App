@@ -1,193 +1,205 @@
 /**
- * OMNIVIS — Main Application Component
- * Full dashboard layout: top bar, sidebars, 2x2 canvas grid, bottom detection strip.
+ * OMNIVIS — application shell
  */
-import React, { useEffect, useState } from 'react'
-import { useOmnivisStore } from './store/omnivis.store'
-import { useWebSocket } from './hooks/useWebSocket'
-import { useCamera } from './hooks/useCamera'
-import { CanvasPanel } from './components/CanvasPanel'
+import React, { useEffect, useRef } from 'react'
+import { Toaster, toast } from 'react-hot-toast'
+import { useTranslation } from 'react-i18next'
+import i18n from './i18n'
+import { Language, useOmnivisStore } from './store/omnivis.store'
+import { stream } from './lib/stream'
+import { CanvasPanel, panelCanvases } from './components/CanvasPanel'
 import { LeftSidebar, RightSidebar } from './components/Sidebar'
 import { DetectionStrip } from './components/DetectionStrip'
 
+function useRecorder() {
+  const recorder = useRef<MediaRecorder | null>(null)
+  const setRecording = useOmnivisStore((s) => s.setRecording)
+
+  const start = () => {
+    const panels = useOmnivisStore.getState().panels
+    const preferred = panels.findIndex((p) => p.isFullscreen)
+    const canvas = (preferred >= 0 ? panelCanvases[preferred] : null) ?? panelCanvases.find(Boolean)
+      ?? document.querySelector<HTMLCanvasElement>('[data-panel] canvas')
+    if (!canvas) return toast.error('Start a source first — nothing to record yet')
+    const mime = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'].find((m) => MediaRecorder.isTypeSupported(m))
+    const mr = new MediaRecorder(canvas.captureStream(15), mime ? { mimeType: mime, videoBitsPerSecond: 4_000_000 } : undefined)
+    const chunks: Blob[] = []
+    mr.ondataavailable = (e) => e.data.size && chunks.push(e.data)
+    mr.onstop = () => {
+      const url = URL.createObjectURL(new Blob(chunks, { type: 'video/webm' }))
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `omnivis_recording_${new Date().toISOString().replace(/[:.]/g, '-')}.webm`
+      a.click()
+      setTimeout(() => URL.revokeObjectURL(url), 5000)
+      setRecording(false)
+    }
+    mr.start(1000)
+    recorder.current = mr
+    setRecording(true)
+    toast.success('Recording started', { id: 'rec' })
+  }
+  const stop = () => recorder.current?.state === 'recording' && recorder.current.stop()
+  return { start, stop }
+}
+
 const App: React.FC = () => {
-  const {
-    isConnected, theme, toggleTheme, currentFps, currentInferenceMs,
-    isRecording, toggleRecording, detections, alertLevel,
-    language, setLanguage, inputSource,
-  } = useOmnivisStore()
+  const { t } = useTranslation()
+  const isConnected = useOmnivisStore((s) => s.isConnected)
+  const theme = useOmnivisStore((s) => s.theme)
+  const toggleTheme = useOmnivisStore((s) => s.toggleTheme)
+  const language = useOmnivisStore((s) => s.language)
+  const setLanguage = useOmnivisStore((s) => s.setLanguage)
+  const fps = useOmnivisStore((s) => s.currentFps)
+  const latency = useOmnivisStore((s) => s.currentInferenceMs)
+  const objects = useOmnivisStore((s) => s.frame.detections.length)
+  const alertLevel = useOmnivisStore((s) => s.alertLevel)
+  const sessionId = useOmnivisStore((s) => s.sessionId)
+  const isRunning = useOmnivisStore((s) => s.isRunning)
+  const isRecording = useOmnivisStore((s) => s.isRecording)
+  const serverInfo = useOmnivisStore((s) => s.serverInfo)
+  const anyFullscreen = useOmnivisStore((s) => s.panels.some((p) => p.isFullscreen))
+  const recorder = useRecorder()
 
-  const { sendFrame, sendConfig } = useWebSocket()
-  const [showSettings, setShowSettings] = useState(false)
+  useEffect(() => { stream.start() }, [])
 
-  // Camera hook — sends frames to WebSocket
-  const { videoRef, isActive: cameraActive, error: cameraError } = useCamera({
-    enabled: inputSource === 'webcam' && isConnected,
-    width: 640,
-    height: 480,
-    fps: 12,
-    onFrame: sendFrame,
-  })
-
-  // Apply theme
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark')
     document.documentElement.classList.toggle('light', theme === 'light')
   }, [theme])
 
+  useEffect(() => { i18n.changeLanguage(language) }, [language])
+
+  // Keep module load states fresh (models warm up in the background on the server).
+  useEffect(() => {
+    if (!isConnected) return
+    const poll = async () => {
+      try {
+        const r = await fetch('/api/modules')
+        if (!r.ok) return
+        const st = await r.json()
+        const prev = useOmnivisStore.getState().serverInfo
+        useOmnivisStore.getState().setServerHello(
+          {
+            version: prev?.version ?? '', device: st.device, gpu: st.gpu, default_model: st.default_model,
+            loaded_models: st.loaded_models, available_models: st.available_models, runtime: st.runtime,
+          },
+          st.modules,
+        )
+      } catch { /* server restarting */ }
+    }
+    poll()
+    const id = setInterval(poll, 4000)
+    return () => clearInterval(id)
+  }, [isConnected])
+
+  const downloadReport = () => {
+    if (!sessionId) return
+    window.open(`/api/session/${sessionId}/report`, '_blank')
+  }
+
   return (
-    <div className="h-screen w-screen flex flex-col bg-surface-950 bg-grid overflow-hidden">
-      {/* ═══ Top Bar ══════════════════════════════════════════════════ */}
-      <header className="h-12 flex items-center justify-between px-4 border-b border-white/5 bg-surface-900/60 backdrop-blur-xl z-30 flex-shrink-0">
-        {/* Logo + Status */}
+    <div className="h-screen w-screen flex flex-col bg-surface-950 bg-grid overflow-hidden text-white">
+      <Toaster position="bottom-center" toastOptions={{
+        style: { background: 'rgba(15,23,42,0.95)', color: '#e2e8f0', border: '1px solid rgba(255,255,255,0.1)', fontSize: 12 },
+      }} />
+
+      <header className="h-12 flex items-center justify-between px-4 border-b border-white/5 bg-surface-900/70 backdrop-blur-xl z-30 flex-shrink-0">
         <div className="flex items-center gap-4">
           <div className="flex items-center gap-2">
-            <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-omni-500 to-omni-700 flex items-center justify-center shadow-lg shadow-omni-500/30">
+            <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-omni-500 to-violet-700 flex items-center justify-center shadow-lg shadow-omni-500/30">
               <svg className="w-5 h-5 text-white" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}>
                 <circle cx="12" cy="12" r="3" />
-                <path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42" />
+                <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z" />
               </svg>
             </div>
-            <div>
+            <div className="leading-tight">
               <h1 className="text-sm font-black tracking-tight gradient-text">OMNIVIS</h1>
-              <span className="text-[9px] text-white/30 font-medium tracking-widest uppercase">Vision Intelligence</span>
+              <span className="text-[9px] text-white/35 font-medium tracking-widest uppercase">{t('app.subtitle')}</span>
             </div>
           </div>
 
-          {/* Connection Status */}
-          <div className="flex items-center gap-2 px-3 py-1 rounded-full bg-white/5 border border-white/5">
+          <div className="flex items-center gap-2 px-3 py-1 rounded-full bg-white/5 border border-white/5"
+            title={serverInfo ? `OMNIVIS ${serverInfo.version} · ${serverInfo.device}` : ''}>
             <div className={`status-dot ${isConnected ? 'status-green' : 'status-red'}`} />
-            <span className="text-[10px] font-medium text-white/50">
-              {isConnected ? 'Connected' : 'Disconnected'}
-            </span>
+            <span className="text-[10px] font-medium text-white/55">{isConnected ? t('app.connected') : t('app.disconnected')}</span>
           </div>
 
-          {/* Alert Level */}
           <div className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[10px] font-bold uppercase tracking-wider
-            ${alertLevel === 'green' ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-400' :
-              alertLevel === 'yellow' ? 'bg-amber-500/10 border-amber-500/20 text-amber-400' :
-              'bg-red-500/10 border-red-500/20 text-red-400 animate-pulse'}`}>
+            ${alertLevel === 'green' ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-400'
+              : alertLevel === 'yellow' ? 'bg-amber-500/10 border-amber-500/20 text-amber-400'
+                : 'bg-red-500/15 border-red-500/30 text-red-400 animate-pulse'}`}>
             <span>{alertLevel === 'green' ? '✓' : alertLevel === 'yellow' ? '⚠' : '🚨'}</span>
-            {alertLevel.toUpperCase()}
+            {t(`alerts.${alertLevel === 'green' ? 'normal' : alertLevel === 'yellow' ? 'suspicious' : 'anomaly'}`)}
           </div>
         </div>
 
-        {/* Center — Performance */}
-        <div className="flex items-center gap-6">
-          <div className="flex items-center gap-4 px-4 py-1 rounded-full bg-white/[0.03] border border-white/5">
-            <div className="text-center">
-              <div className="text-sm font-bold font-mono text-emerald-400">{currentFps.toFixed(1)}</div>
-              <div className="text-[8px] text-white/30 uppercase">FPS</div>
-            </div>
-            <div className="w-px h-6 bg-white/10" />
-            <div className="text-center">
-              <div className="text-sm font-bold font-mono text-amber-400">{currentInferenceMs.toFixed(0)}</div>
-              <div className="text-[8px] text-white/30 uppercase">MS</div>
-            </div>
-            <div className="w-px h-6 bg-white/10" />
-            <div className="text-center">
-              <div className="text-sm font-bold font-mono text-omni-400">{detections.length}</div>
-              <div className="text-[8px] text-white/30 uppercase">DETS</div>
-            </div>
-          </div>
+        <div className="flex items-center gap-4 px-4 py-1 rounded-full bg-white/[0.03] border border-white/5">
+          <Stat value={fps.toFixed(1)} label={t('header.fps')} color="text-emerald-400" />
+          <div className="w-px h-6 bg-white/10" />
+          <Stat value={latency.toFixed(0)} label={t('header.latency')} color="text-amber-400" />
+          <div className="w-px h-6 bg-white/10" />
+          <Stat value={String(objects)} label={t('header.objects')} color="text-omni-300" />
         </div>
 
-        {/* Right — Controls */}
-        <div className="flex items-center gap-2">
-          {/* Camera indicator */}
-          {cameraActive && (
-            <div className="flex items-center gap-1.5 px-2 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/20">
+        <div className="flex items-center gap-1.5">
+          {isRunning && (
+            <div className="flex items-center gap-1.5 px-2 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/20 mr-1">
               <div className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-              <span className="text-[10px] text-emerald-400 font-medium">LIVE</span>
+              <span className="text-[10px] text-emerald-400 font-semibold">{t('app.live')}</span>
             </div>
           )}
-
-          {/* Record */}
-          <button
-            onClick={toggleRecording}
-            className={`p-2 rounded-lg transition-all ${isRecording ? 'bg-red-500/20 text-red-400' : 'hover:bg-white/5 text-white/40'}`}
-            title={isRecording ? 'Stop Recording' : 'Start Recording'}
-          >
+          <HeaderButton title={t('header.report')} onClick={downloadReport} disabled={!sessionId}>
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 17v-2m3 2v-4m3 4v-6m2 10H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+          </HeaderButton>
+          <button onClick={isRecording ? recorder.stop : recorder.start}
+            className={`p-2 rounded-lg transition-all ${isRecording ? 'bg-red-500/20 text-red-400' : 'hover:bg-white/5 text-white/45'}`}
+            title={isRecording ? t('header.stopRecord') : t('header.record')}>
             <div className={`w-3 h-3 rounded-full ${isRecording ? 'bg-red-500 animate-pulse' : 'border-2 border-current'}`} />
           </button>
-
-          {/* Language */}
-          <select
-            value={language}
-            onChange={e => setLanguage(e.target.value as any)}
-            className="bg-white/5 border border-white/10 rounded-lg px-2 py-1 text-[10px] text-white/60 focus:outline-none"
-          >
+          <select value={language} onChange={(e) => setLanguage(e.target.value as Language)}
+            className="rounded-lg px-2 py-1 text-[10px] focus:outline-none">
             <option value="en">EN</option>
             <option value="ta">தமிழ்</option>
             <option value="hi">हिंदी</option>
           </select>
-
-          {/* Theme Toggle */}
-          <button
-            onClick={toggleTheme}
-            className="p-2 rounded-lg hover:bg-white/5 transition-colors text-white/40 hover:text-white/80"
-            title="Toggle Theme"
-          >
-            {theme === 'dark' ? (
-              <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z" />
-              </svg>
-            ) : (
-              <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z" />
-              </svg>
-            )}
-          </button>
-
-          {/* Settings */}
-          <button
-            onClick={() => setShowSettings(!showSettings)}
-            className="p-2 rounded-lg hover:bg-white/5 transition-colors text-white/40 hover:text-white/80"
-            title="Settings"
-          >
-            <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.066 2.573c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.573 1.066c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.066-2.573c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
-            </svg>
-          </button>
+          <HeaderButton title={t('header.theme')} onClick={toggleTheme}>
+            {theme === 'dark'
+              ? <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z" />
+              : <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z" />}
+          </HeaderButton>
         </div>
       </header>
 
-      {/* ═══ Main Content ════════════════════════════════════════════ */}
-      <div className="flex-1 flex overflow-hidden">
-        {/* Left Sidebar */}
+      <div className="flex-1 flex overflow-hidden min-h-0">
         <LeftSidebar />
-
-        {/* Center — 2×2 Canvas Grid */}
-        <main className="flex-1 p-3 flex flex-col gap-3 min-w-0">
-          <div className="flex-1 grid grid-cols-2 grid-rows-2 gap-3 min-h-0">
-            <CanvasPanel panelIndex={0} />
-            <CanvasPanel panelIndex={1} />
-            <CanvasPanel panelIndex={2} />
-            <CanvasPanel panelIndex={3} />
+        <main className={`flex-1 p-3 min-w-0 min-h-0 ${anyFullscreen ? '' : 'overflow-hidden'}`}>
+          <div className="h-full grid grid-cols-2 grid-rows-2 gap-3 min-h-0">
+            {[0, 1, 2, 3].map((i) => <CanvasPanel key={i} panelIndex={i} />)}
           </div>
         </main>
-
-        {/* Right Sidebar */}
         <RightSidebar />
       </div>
 
-      {/* ═══ Bottom Bar — Detection Strip ════════════════════════════ */}
       <DetectionStrip />
-
-      {/* Hidden video element for camera */}
-      <video ref={videoRef} className="hidden" muted playsInline />
-
-      {/* Camera error toast */}
-      {cameraError && (
-        <div className="fixed bottom-16 left-1/2 -translate-x-1/2 z-50 animate-slide-in">
-          <div className="alert-banner alert-yellow px-4 py-2 rounded-xl shadow-2xl">
-            <span className="text-sm">📷 {cameraError}</span>
-          </div>
-        </div>
-      )}
     </div>
   )
 }
+
+const Stat: React.FC<{ value: string; label: string; color: string }> = ({ value, label, color }) => (
+  <div className="text-center min-w-[36px]">
+    <div className={`text-sm font-bold font-mono ${color}`}>{value}</div>
+    <div className="text-[8px] text-white/35 uppercase">{label}</div>
+  </div>
+)
+
+const HeaderButton: React.FC<{ title: string; onClick: () => void; disabled?: boolean; children: React.ReactNode }> = (
+  { title, onClick, disabled, children },
+) => (
+  <button onClick={onClick} disabled={disabled} title={title}
+    className="p-2 rounded-lg hover:bg-white/5 transition-colors text-white/45 hover:text-white/85 disabled:opacity-30 disabled:cursor-not-allowed">
+    <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">{children}</svg>
+  </button>
+)
 
 export default App

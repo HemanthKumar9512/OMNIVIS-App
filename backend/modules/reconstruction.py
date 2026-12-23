@@ -1,275 +1,142 @@
 """
-OMNIVIS — 3D Reconstruction Module
-Feature matching + Structure from Motion + Dense reconstruction.
+OMNIVIS — 3D Reconstruction
+  * DepthPointCloud: dense coloured point cloud by back-projecting the MiDaS
+    depth map through a pinhole camera model (default 60° horizontal FOV).
+  * SfMReconstructor: sparse two-view Structure-from-Motion (ORB + essential
+    matrix + triangulation) used when depth estimation is disabled.
 """
+import time
+from collections import deque
+from typing import Any, Deque, Dict, Optional
+
 import cv2
 import numpy as np
-import time
-import logging
-from typing import Dict, Any, List, Optional, Tuple
 
-logger = logging.getLogger(__name__)
+
+def _pack_colors(bgr: np.ndarray) -> list:
+    """(N,3) uint8 BGR -> list of 0xRRGGBB integers (compact JSON)."""
+    bgr = bgr.astype(np.int64)
+    return ((bgr[:, 2] << 16) | (bgr[:, 1] << 8) | bgr[:, 0]).tolist()
+
+
+class DepthPointCloud:
+    def __init__(self, max_points: int = 3200, hfov_deg: float = 60.0, depth_range: float = 6.0):
+        self.max_points = max_points
+        self.hfov = np.radians(hfov_deg)
+        self.depth_range = depth_range
+
+    def build(self, frame: np.ndarray, nearness: np.ndarray) -> Dict[str, Any]:
+        start = time.perf_counter()
+        h, w = frame.shape[:2]
+        gw = max(2, int(np.sqrt(self.max_points * w / h)))
+        gh = max(2, int(self.max_points / gw))
+        near = cv2.resize(nearness, (gw, gh), interpolation=cv2.INTER_AREA)
+        cols = cv2.resize(frame, (gw, gh), interpolation=cv2.INTER_AREA).reshape(-1, 3)
+
+        # MiDaS gives relative inverse depth (affine-ambiguous), so metric depth is not
+        # recoverable; a smooth monotonic mapping to [1, depth_range] keeps scene layout
+        # readable instead of flattening the background onto one far plane.
+        z = 1.0 + (self.depth_range - 1.0) * np.power(1.0 - np.clip(near, 0.0, 1.0), 1.4)
+        fx = (gw / 2.0) / np.tan(self.hfov / 2.0)
+        u, v = np.meshgrid(np.arange(gw) - (gw - 1) / 2.0, np.arange(gh) - (gh - 1) / 2.0)
+        x = u * z / fx
+        y = -v * z / fx
+
+        # Drop points on strong depth discontinuities ("flying pixels").
+        gy, gx = np.gradient(z)
+        keep = (np.hypot(gx, gy) < 0.35 * z).reshape(-1)
+        pts = np.stack([x, y, -z], axis=-1).reshape(-1, 3)[keep]
+        cols = cols[keep]
+        return {
+            "points": np.round(pts, 3).reshape(-1).tolist(),
+            "colors": _pack_colors(cols),
+            "count": int(len(pts)),
+            "method": "depth back-projection",
+            "inference_ms": round((time.perf_counter() - start) * 1000, 1),
+        }
 
 
 class SfMReconstructor:
-    """Structure from Motion 3D reconstruction pipeline."""
+    """Sparse incremental two-view SfM with bounded memory. One instance per stream."""
 
-    def __init__(self, feature_method: str = "orb", device: str = "auto"):
-        self.feature_method = feature_method
-        self.device = device
-        self.frames: List[np.ndarray] = []
-        self.keypoints_list: List[list] = []
-        self.descriptors_list: List[np.ndarray] = []
-        self.matches_list: List[list] = []
-        self.point_cloud: Optional[np.ndarray] = None
-        self.point_colors: Optional[np.ndarray] = None
-        self.camera_poses: List[np.ndarray] = []
+    def __init__(self, max_points: int = 20000, n_features: int = 1500):
+        self.detector = cv2.ORB_create(nfeatures=n_features)
+        self.matcher = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=False)
+        self.max_points = max_points
+        self.prev_kp = None
+        self.prev_desc = None
+        self.prev_shape = None
+        self.points: Deque[np.ndarray] = deque()
+        self.colors: Deque[np.ndarray] = deque()
+        self.total = 0
+        self.R = np.eye(3)
+        self.t = np.zeros((3, 1))
 
-        # Camera intrinsics (default — override with calibration)
-        self.K = np.array([
-            [800, 0, 320],
-            [0, 800, 240],
-            [0, 0, 1]
-        ], dtype=np.float64)
-
-        self._init_feature_detector()
-
-    def _init_feature_detector(self):
-        """Initialize feature detector and matcher."""
-        if self.feature_method == "sift":
-            self.detector = cv2.SIFT_create(nfeatures=2000)
-            self.matcher = cv2.BFMatcher(cv2.NORM_L2, crossCheck=False)
-        elif self.feature_method == "orb":
-            self.detector = cv2.ORB_create(nfeatures=3000, scaleFactor=1.2, nlevels=8)
-            self.matcher = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=False)
-        else:
-            self.detector = cv2.ORB_create(nfeatures=3000)
-            self.matcher = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=False)
+    def _K(self, w: int, h: int) -> np.ndarray:
+        f = 0.9 * w  # ≈ 58° HFOV when the camera is uncalibrated
+        return np.array([[f, 0, w / 2], [0, f, h / 2], [0, 0, 1]], dtype=np.float64)
 
     def add_frame(self, frame: np.ndarray) -> Dict[str, Any]:
-        """Add a frame to the reconstruction pipeline."""
         start = time.perf_counter()
+        h, w = frame.shape[:2]
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        kp, desc = self.detector.detectAndCompute(gray, None)
+        info = {"keypoints": len(kp), "matches": 0, "inliers": 0, "new_points": 0}
 
-        # Detect features
-        keypoints, descriptors = self.detector.detectAndCompute(gray, None)
+        if desc is not None and self.prev_desc is not None and self.prev_shape == gray.shape:
+            pairs = self.matcher.knnMatch(self.prev_desc, desc, k=2)
+            good = [m for m, n in (p for p in pairs if len(p) == 2) if m.distance < 0.75 * n.distance]
+            info["matches"] = len(good)
+            if len(good) >= 30:
+                p1 = np.float32([self.prev_kp[m.queryIdx].pt for m in good])
+                p2 = np.float32([kp[m.trainIdx].pt for m in good])
+                parallax = float(np.median(np.linalg.norm(p1 - p2, axis=1)))
+                K = self._K(w, h)
+                E, mask = cv2.findEssentialMat(p1, p2, K, method=cv2.RANSAC, prob=0.999, threshold=1.0)
+                if E is not None and E.shape == (3, 3) and parallax > 2.0:
+                    n_in, R, t, pose_mask = cv2.recoverPose(E, p1, p2, K, mask=mask)
+                    info["inliers"] = int(n_in)
+                    if n_in >= 20:
+                        sel = pose_mask.ravel() > 0
+                        P1 = K @ np.hstack([np.eye(3), np.zeros((3, 1))])
+                        P2 = K @ np.hstack([R, t])
+                        X = cv2.triangulatePoints(P1, P2, p1[sel].T, p2[sel].T)
+                        X = (X[:3] / X[3:]).T
+                        ok = np.isfinite(X).all(axis=1) & (X[:, 2] > 0.1) & (X[:, 2] < 50)
+                        X, src = X[ok], p2[sel][ok]
+                        if len(X):
+                            # (R, t) map world -> previous camera; invert to bring points to world.
+                            Xw = (self.R.T @ (X.T - self.t)).T
+                            self.R, self.t = R @ self.R, R @ self.t + t
+                            xs = np.clip(src[:, 0].astype(int), 0, w - 1)
+                            ys = np.clip(src[:, 1].astype(int), 0, h - 1)
+                            self.points.append(Xw * np.array([1, -1, -1]))
+                            self.colors.append(frame[ys, xs])
+                            self.total += len(Xw)
+                            info["new_points"] = int(len(Xw))
+                            while self.total > self.max_points and len(self.points) > 1:
+                                self.total -= len(self.points.popleft())
+                                self.colors.popleft()
 
-        result = {
-            "keypoints_count": len(keypoints),
-            "matches_count": 0,
-            "inliers_count": 0,
-            "frame_index": len(self.frames),
-            "inference_ms": 0,
-        }
+        self.prev_kp, self.prev_desc, self.prev_shape = kp, desc, gray.shape
+        info["total_points"] = self.total
+        info["inference_ms"] = round((time.perf_counter() - start) * 1000, 1)
+        return info
 
-        if descriptors is not None and len(self.frames) > 0 and self.descriptors_list[-1] is not None:
-            # Match with previous frame
-            prev_descriptors = self.descriptors_list[-1]
-            prev_keypoints = self.keypoints_list[-1]
+    def get_point_cloud(self, max_points: int = 4000) -> Dict[str, Any]:
+        if not self.points:
+            return {"points": [], "colors": [], "count": 0, "method": "sparse SfM"}
+        pts = np.concatenate(list(self.points))
+        cols = np.concatenate(list(self.colors))
+        if len(pts) > max_points:
+            idx = np.random.default_rng(0).choice(len(pts), max_points, replace=False)
+            pts, cols = pts[idx], cols[idx]
+        # Normalise scale for display.
+        center = np.median(pts, axis=0)
+        scale = np.percentile(np.linalg.norm(pts - center, axis=1), 90) + 1e-6
+        pts = (pts - center) / scale * 3.0
+        return {"points": np.round(pts, 3).reshape(-1).tolist(), "colors": _pack_colors(cols),
+                "count": int(len(pts)), "method": "sparse SfM"}
 
-            matches = self.matcher.knnMatch(prev_descriptors, descriptors, k=2)
-
-            # Lowe's ratio test
-            good_matches = []
-            for m_list in matches:
-                if len(m_list) == 2:
-                    m, n = m_list
-                    if m.distance < 0.75 * n.distance:
-                        good_matches.append(m)
-
-            result["matches_count"] = len(good_matches)
-
-            if len(good_matches) >= 8:
-                # Compute fundamental matrix with RANSAC
-                pts1 = np.float32([prev_keypoints[m.queryIdx].pt for m in good_matches])
-                pts2 = np.float32([keypoints[m.trainIdx].pt for m in good_matches])
-
-                E, mask = cv2.findEssentialMat(pts1, pts2, self.K, method=cv2.RANSAC, prob=0.999, threshold=1.0)
-                inlier_count = int(mask.sum()) if mask is not None else 0
-                result["inliers_count"] = inlier_count
-
-                if E is not None and inlier_count > 10:
-                    _, R, t, mask_pose = cv2.recoverPose(E, pts1, pts2, self.K, mask=mask)
-
-                    # Triangulate points
-                    pts1_inlier = pts1[mask_pose.ravel() > 0]
-                    pts2_inlier = pts2[mask_pose.ravel() > 0]
-
-                    if len(pts1_inlier) > 0:
-                        P1 = self.K @ np.hstack([np.eye(3), np.zeros((3, 1))])
-                        P2 = self.K @ np.hstack([R, t])
-
-                        points_4d = cv2.triangulatePoints(
-                            P1, P2,
-                            pts1_inlier.T, pts2_inlier.T
-                        )
-                        points_3d = (points_4d[:3] / points_4d[3:]).T
-
-                        # Filter invalid points
-                        valid = np.all(np.isfinite(points_3d), axis=1)
-                        points_3d = points_3d[valid]
-                        depths = points_3d[:, 2]
-                        valid_depth = (depths > 0) & (depths < 100)
-                        points_3d = points_3d[valid_depth]
-
-                        # Get colors from frame
-                        if len(points_3d) > 0:
-                            colors = []
-                            for pt2d in pts2_inlier[:len(points_3d)]:
-                                x, y = int(pt2d[0]), int(pt2d[1])
-                                x = max(0, min(x, frame.shape[1] - 1))
-                                y = max(0, min(y, frame.shape[0] - 1))
-                                colors.append(frame[y, x][::-1])  # BGR to RGB
-
-                            if self.point_cloud is None:
-                                self.point_cloud = points_3d
-                                self.point_colors = np.array(colors)
-                            else:
-                                self.point_cloud = np.vstack([self.point_cloud, points_3d])
-                                self.point_colors = np.vstack([self.point_colors, np.array(colors)])
-
-                            # Keep point cloud manageable
-                            if len(self.point_cloud) > 50000:
-                                indices = np.random.choice(len(self.point_cloud), 50000, replace=False)
-                                self.point_cloud = self.point_cloud[indices]
-                                self.point_colors = self.point_colors[indices]
-
-                    self.camera_poses.append(np.hstack([R, t]))
-
-                self.matches_list.append(good_matches)
-
-        self.frames.append(frame)
-        self.keypoints_list.append(keypoints)
-        self.descriptors_list.append(descriptors)
-
-        result["inference_ms"] = (time.perf_counter() - start) * 1000
-        result["total_points"] = len(self.point_cloud) if self.point_cloud is not None else 0
-        result["total_frames"] = len(self.frames)
-
-        return result
-
-    def get_point_cloud(self) -> Dict[str, Any]:
-        """Get current point cloud data for 3D visualization."""
-        if self.point_cloud is None or len(self.point_cloud) == 0:
-            return {"points": [], "colors": [], "count": 0}
-
-        return {
-            "points": self.point_cloud.tolist(),
-            "colors": (self.point_colors / 255.0).tolist() if self.point_colors is not None else [],
-            "count": len(self.point_cloud),
-            "camera_poses": [p.tolist() for p in self.camera_poses],
-        }
-
-    def draw_matches(self, frame: np.ndarray) -> np.ndarray:
-        """Draw feature keypoints on frame."""
-        if len(self.keypoints_list) == 0:
-            return frame
-        return cv2.drawKeypoints(frame, self.keypoints_list[-1], None,
-                                color=(0, 255, 0), flags=cv2.DRAW_MATCHES_FLAGS_DRAW_RICH_KEYPOINTS)
-
-    def set_camera_matrix(self, K: np.ndarray):
-        """Update camera intrinsic matrix from calibration."""
-        self.K = K
-
-    def reset(self):
-        """Reset the reconstruction pipeline."""
-        self.frames.clear()
-        self.keypoints_list.clear()
-        self.descriptors_list.clear()
-        self.matches_list.clear()
-        self.point_cloud = None
-        self.point_colors = None
-        self.camera_poses.clear()
-
-
-class WaveletAnalyzer:
-    """2D Wavelet decomposition for texture analysis."""
-
-    def __init__(self, wavelet: str = "haar", levels: int = 3):
-        self.wavelet = wavelet
-        self.levels = levels
-
-    def decompose(self, frame: np.ndarray) -> Dict[str, Any]:
-        """Perform 2D DWT decomposition."""
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).astype(np.float32)
-
-        try:
-            import pywt
-            coeffs = pywt.wavedec2(gray, self.wavelet, level=self.levels)
-
-            subbands = {"LL": coeffs[0]}
-            for i, (LH, HL, HH) in enumerate(coeffs[1:], 1):
-                subbands[f"LH_{i}"] = LH
-                subbands[f"HL_{i}"] = HL
-                subbands[f"HH_{i}"] = HH
-
-            return {
-                "subbands": {k: v.tolist() for k, v in subbands.items()},
-                "energy": {k: float(np.sum(v ** 2)) for k, v in subbands.items()},
-            }
-        except ImportError:
-            # Fallback: manual Haar wavelet using averaging/differencing
-            return self._manual_haar(gray)
-
-    def _manual_haar(self, gray: np.ndarray) -> Dict[str, Any]:
-        """Manual Haar-like decomposition using OpenCV."""
-        h, w = gray.shape
-        # Downsample for LL (approximation)
-        LL = cv2.pyrDown(gray)
-        # Compute details via subtraction
-        LL_up = cv2.pyrUp(LL, dstsize=(w, h))
-        detail = gray - LL_up
-
-        return {
-            "subbands": {
-                "LL": LL.tolist(),
-                "detail": detail.tolist(),
-            },
-            "energy": {
-                "LL": float(np.sum(LL ** 2)),
-                "detail": float(np.sum(detail ** 2)),
-            },
-        }
-
-    def compute_glcm_features(self, frame: np.ndarray) -> Dict[str, float]:
-        """Compute GLCM texture features."""
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        # Quantize to fewer levels for GLCM
-        gray_q = (gray // 16).astype(np.uint8)  # 16 levels
-
-        h, w = gray_q.shape
-        levels = 16
-        glcm = np.zeros((levels, levels), dtype=np.float64)
-
-        # Compute co-occurrence for distance=1, angle=0
-        for y in range(h):
-            for x in range(w - 1):
-                i, j = gray_q[y, x], gray_q[y, x + 1]
-                glcm[i, j] += 1
-                glcm[j, i] += 1  # Symmetric
-
-        # Normalize
-        glcm_sum = glcm.sum()
-        if glcm_sum > 0:
-            glcm /= glcm_sum
-
-        # Compute features
-        contrast = 0.0
-        energy = 0.0
-        homogeneity = 0.0
-        entropy_val = 0.0
-
-        for i in range(levels):
-            for j in range(levels):
-                contrast += (i - j) ** 2 * glcm[i, j]
-                energy += glcm[i, j] ** 2
-                homogeneity += glcm[i, j] / (1 + abs(i - j))
-                if glcm[i, j] > 0:
-                    entropy_val -= glcm[i, j] * np.log2(glcm[i, j])
-
-        return {
-            "contrast": contrast,
-            "energy": energy,
-            "homogeneity": homogeneity,
-            "entropy": entropy_val,
-        }
+    def reset(self) -> None:
+        self.__init__(self.max_points)

@@ -1,0 +1,15 @@
+# Render Blueprint: https://render.com/docs/blueprint-spec
+# Deploy: Render dashboard → New → Blueprint → select this repository.
+services:
+  - type: web
+    name: omnivis
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile.lite
+    dockerContext: .
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: JWT_SECRET_KEY
+        generateValue: true

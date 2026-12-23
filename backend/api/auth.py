@@ -19,7 +19,11 @@ from db.models import User, UserRole
 from api.schemas import TokenPayload
 
 # ── Config ─────────────────────────────────────────────────────
-SECRET_KEY = os.getenv("JWT_SECRET_KEY", "omnivis-super-secret-key-change-in-production-!@#$%")
+SECRET_KEY = os.getenv("JWT_SECRET_KEY") or secrets.token_urlsafe(48)
+if not os.getenv("JWT_SECRET_KEY"):
+    import logging
+    logging.getLogger("omnivis.auth").warning(
+        "JWT_SECRET_KEY not set — using a random per-process key (tokens reset on restart)")
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 15
 REFRESH_TOKEN_EXPIRE_DAYS = 7
@@ -31,7 +35,13 @@ GITHUB_CLIENT_ID = os.getenv("GITHUB_CLIENT_ID", "")
 GITHUB_CLIENT_SECRET = os.getenv("GITHUB_CLIENT_SECRET", "")
 
 # ── Password Hashing ──────────────────────────────────────────
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+# Use PBKDF2 as the default hash algorithm so password hashing remains stable
+# even when the installed bcrypt backend is incompatible with the environment.
+pwd_context = CryptContext(
+    schemes=["bcrypt", "pbkdf2_sha256"],
+    default="pbkdf2_sha256",
+    deprecated="auto",
+)
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login", auto_error=False)
 api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
@@ -164,6 +174,8 @@ async def get_google_user_info(code: str) -> dict:
             }
         )
         token_data = token_resp.json()
+        if "access_token" not in token_data:
+            raise HTTPException(status_code=400, detail=f"Google OAuth failed: {token_data.get('error_description') or token_data.get('error') or 'no access token'}")
 
         # Get user info
         user_resp = await client.get(
@@ -188,6 +200,8 @@ async def get_github_user_info(code: str) -> dict:
             headers={"Accept": "application/json"}
         )
         token_data = token_resp.json()
+        if "access_token" not in token_data:
+            raise HTTPException(status_code=400, detail=f"GitHub OAuth failed: {token_data.get('error_description') or token_data.get('error') or 'no access token'}")
 
         # Get user info
         user_resp = await client.get(
@@ -201,8 +215,8 @@ async def get_github_user_info(code: str) -> dict:
             "https://api.github.com/user/emails",
             headers={"Authorization": f"Bearer {token_data['access_token']}"}
         )
-        emails = email_resp.json()
-        primary_email = next((e["email"] for e in emails if e["primary"]), None)
+        emails = email_resp.json() if email_resp.status_code == 200 else []
+        primary_email = next((e.get("email") for e in emails if isinstance(e, dict) and e.get("primary")), None)
         user_info["email"] = primary_email or user_info.get("email")
 
         return user_info

@@ -1,47 +1,115 @@
 {
   "app": {
-    "title": "OMNIVIS — Omniscient Vision Intelligence System",
     "subtitle": "Vision Intelligence",
     "connected": "Connected",
-    "disconnected": "Disconnected"
+    "disconnected": "Disconnected",
+    "live": "LIVE"
   },
-  "modules": {
-    "detection": "Object Detection",
-    "segmentation": "Segmentation",
-    "face": "Face Analysis",
-    "optical_flow": "Optical Flow",
-    "depth": "Depth Estimation",
-    "reconstruction": "3D Reconstruction",
-    "tracking": "Multi-Object Tracking",
-    "scene_graph": "Scene Graph",
-    "trajectory": "Trajectory Prediction",
-    "anomaly": "Anomaly Detection",
-    "gait": "Gait Analysis",
-    "action": "Action Recognition"
+  "header": {
+    "fps": "FPS",
+    "latency": "MS",
+    "objects": "OBJ",
+    "report": "Download session report (PDF)",
+    "record": "Record panel video",
+    "stopRecord": "Stop recording",
+    "theme": "Toggle theme"
   },
   "controls": {
+    "title": "Controls",
     "source": "Input Source",
+    "webcam": "Webcam (live)",
+    "file": "Image / video file",
+    "stream": "Stream URL (RTSP · HTTP · YouTube)",
+    "start": "Start analysis",
+    "stop": "Stop",
+    "streamPlaceholder": "rtsp://…, http://…/video.mp4 or YouTube link",
     "model": "Detection Model",
+    "thresholds": "Thresholds",
     "confidence": "Confidence",
     "nms": "NMS IoU",
+    "privacy": "Privacy: blur faces",
     "modules": "Modules",
-    "thresholds": "Thresholds"
+    "dropFile": "Drop a file or click to upload",
+    "fileTypes": "JPG · PNG · WebP · MP4 · WebM · MOV",
+    "reset": "Reset tracking"
+  },
+  "modules": {
+    "detection": "Detection",
+    "segmentation": "Segmentation",
+    "face": "Faces",
+    "optical_flow": "Optical Flow",
+    "depth": "Depth",
+    "reconstruction": "3D Reconstruction",
+    "tracking": "Tracking",
+    "scene_graph": "Scene Graph",
+    "trajectory": "Trajectory",
+    "anomaly": "Anomaly",
+    "gait": "Pose & Gait"
+  },
+  "desc": {
+    "detection": "YOLOv8 · 80 COCO classes",
+    "segmentation": "YOLOv8-seg instance masks",
+    "face": "YuNet CNN face detector",
+    "optical_flow": "Dense motion field",
+    "depth": "MiDaS monocular depth",
+    "reconstruction": "Depth back-projection point cloud",
+    "tracking": "ByteTrack + Kalman filter",
+    "scene_graph": "Object relationships",
+    "trajectory": "Motion forecasting",
+    "anomaly": "Rules + IsolationForest/SVM",
+    "gait": "YOLOv8-pose · posture & cadence"
+  },
+  "analytics": {
+    "title": "Analytics",
+    "resources": "System Resources",
+    "cpu": "CPU",
+    "ram": "RAM",
+    "gpu": "GPU",
+    "latency": "Latency",
+    "timings": "Pipeline Timing",
+    "sceneGraph": "Scene Graph"
   },
   "alerts": {
-    "normal": "All systems normal",
-    "suspicious": "Potential anomaly detected",
-    "anomaly": "Confirmed anomaly — immediate attention required",
+    "normal": "Normal",
+    "suspicious": "Suspicious",
+    "anomaly": "Anomaly",
+    "normalDesc": "No anomalies detected",
+    "suspiciousDesc": "Potential anomaly detected",
+    "anomalyDesc": "Anomaly confirmed — attention required",
     "history": "Alert History",
-    "clear": "Clear"
+    "clear": "Clear",
+    "learning": "Learning scene baseline"
   },
   "metrics": {
-    "fps": "FPS",
+    "fps": "Throughput (FPS)",
     "latency": "Latency",
     "detections": "Detections",
-    "tracks": "Active Tracks",
-    "system": "System Resources",
-    "gpu": "GPU",
-    "vram": "VRAM",
-    "cpu": "CPU"
+    "tracks": "Active Tracks"
+  },
+  "panels": {
+    "detection": "Object Detection",
+    "segmentation": "Instance Segmentation",
+    "tracking": "Tracking & Trajectories",
+    "depth": "Depth Estimation",
+    "flow": "Optical Flow",
+    "face": "Face Detection",
+    "gait": "Pose & Gait",
+    "3d": "3D Point Cloud",
+    "scene_graph": "Scene Graph"
+  },
+  "panel": {
+    "waiting": "Start a source to begin",
+    "disabled": "Module disabled",
+    "enable": "Enable",
+    "loading": "Loading model…",
+    "noPoints": "Point cloud appears once depth is computed",
+    "noNodes": "No objects in view",
+    "labels": "Toggle labels",
+    "screenshot": "Screenshot",
+    "fullscreen": "Fullscreen"
+  },
+  "strip": {
+    "detections": "Detections",
+    "none": "No detections"
   }
 }

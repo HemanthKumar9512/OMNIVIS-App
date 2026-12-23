@@ -1,95 +1,54 @@
 /**
- * OMNIVIS — Metric Gauge Component
- * Circular gauge charts for GPU utilization, memory, and inference latency.
+ * OMNIVIS — circular resource gauges
  */
 import React from 'react'
+import { useTranslation } from 'react-i18next'
+import { useOmnivisStore } from '../store/omnivis.store'
 
-interface GaugeProps {
-  value: number
-  max: number
-  label: string
-  unit: string
-  color: string
-  size?: number
-}
+interface GaugeProps { value: number; max: number; label: string; unit: string; color: string; size?: number }
 
-export const MetricGauge: React.FC<GaugeProps> = ({
-  value, max, label, unit, color, size = 80,
-}) => {
-  const percentage = Math.min(100, Math.max(0, (value / max) * 100))
-  const radius = (size - 12) / 2
-  const circumference = 2 * Math.PI * radius
-  const strokeDashoffset = circumference * (1 - percentage / 100)
-
+export const MetricGauge: React.FC<GaugeProps> = ({ value, max, label, unit, color, size = 64 }) => {
+  const pct = Math.min(100, Math.max(0, (value / max) * 100))
+  const r = (size - 10) / 2
+  const circ = 2 * Math.PI * r
   return (
     <div className="flex flex-col items-center gap-1">
-      <svg width={size} height={size} className="transform -rotate-90">
-        {/* Background track */}
-        <circle
-          cx={size / 2}
-          cy={size / 2}
-          r={radius}
-          fill="none"
-          stroke="rgba(255,255,255,0.05)"
-          strokeWidth={4}
-        />
-        {/* Progress arc */}
-        <circle
-          cx={size / 2}
-          cy={size / 2}
-          r={radius}
-          fill="none"
-          stroke={color}
-          strokeWidth={4}
-          strokeLinecap="round"
-          strokeDasharray={circumference}
-          strokeDashoffset={strokeDashoffset}
-          className="transition-all duration-500 ease-out"
-          style={{
-            filter: `drop-shadow(0 0 6px ${color}40)`,
-          }}
-        />
-        {/* Center text */}
-        <text
-          x={size / 2}
-          y={size / 2}
-          textAnchor="middle"
-          dominantBaseline="central"
-          fill="white"
-          fontSize="14"
-          fontWeight="700"
-          fontFamily="JetBrains Mono"
-          className="transform rotate-90"
-          style={{ transformOrigin: `${size / 2}px ${size / 2}px` }}
-        >
-          {value.toFixed(0)}
-        </text>
-      </svg>
-      <div className="text-center">
-        <div className="text-[9px] text-white/40 uppercase tracking-widest">{label}</div>
-        <div className="text-[10px] font-mono text-white/25">{unit}</div>
+      <div className="relative" style={{ width: size, height: size }}>
+        <svg width={size} height={size} className="-rotate-90">
+          <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke="rgba(255,255,255,0.06)" strokeWidth={4} />
+          <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke={color} strokeWidth={4} strokeLinecap="round"
+            strokeDasharray={circ} strokeDashoffset={circ * (1 - pct / 100)}
+            className="transition-all duration-500 ease-out" style={{ filter: `drop-shadow(0 0 5px ${color}55)` }} />
+        </svg>
+        <div className="absolute inset-0 flex items-center justify-center text-[13px] font-bold font-mono text-white">
+          {value >= 1000 ? `${(value / 1000).toFixed(1)}k` : value.toFixed(0)}
+        </div>
+      </div>
+      <div className="text-center leading-tight">
+        <div className="text-[9px] text-white/45 uppercase tracking-widest">{label}</div>
+        <div className="text-[9px] font-mono text-white/25">{unit}</div>
       </div>
     </div>
   )
 }
 
 export const MetricGaugeRow: React.FC = () => {
-  // In production these would come from real system metrics via WebSocket
-  const gpuUtil = 45
-  const gpuMem = 2048
-  const cpuUtil = 32
-  const latency = 18
-
+  const { t } = useTranslation()
+  const sys = useOmnivisStore((s) => s.systemMetrics)
+  const latency = useOmnivisStore((s) => s.currentInferenceMs)
+  const gpu = useOmnivisStore((s) => s.serverInfo?.gpu ?? false)
+  const device = useOmnivisStore((s) => s.serverInfo?.device)
   return (
     <div className="glass-card p-3">
-      <div className="text-[11px] font-medium text-white/50 uppercase tracking-wider mb-3">
-        System Resources
+      <div className="flex items-center justify-between mb-3">
+        <span className="text-[11px] font-medium text-white/50 uppercase tracking-wider">{t('analytics.resources')}</span>
+        {device && <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-white/5 text-white/40 uppercase">{device}</span>}
       </div>
       <div className="flex items-center justify-around">
-        <MetricGauge value={gpuUtil} max={100} label="GPU" unit="%" color="#6366f1" />
-        <MetricGauge value={gpuMem} max={8192} label="VRAM" unit="MB" color="#10b981" />
-        <MetricGauge value={cpuUtil} max={100} label="CPU" unit="%" color="#f59e0b" />
-        <MetricGauge value={latency} max={100} label="Latency" unit="ms" color="#ec4899" />
+        <MetricGauge value={sys.cpu_percent} max={100} label={t('analytics.cpu')} unit="%" color="#f59e0b" />
+        <MetricGauge value={sys.memory_percent} max={100} label={t('analytics.ram')} unit="%" color="#10b981" />
+        {gpu && <MetricGauge value={sys.gpu_util} max={100} label={t('analytics.gpu')} unit="%" color="#6366f1" />}
+        <MetricGauge value={latency} max={gpu ? 200 : 1500} label={t('analytics.latency')} unit="ms" color="#ec4899" />
       </div>
     </div>
   )

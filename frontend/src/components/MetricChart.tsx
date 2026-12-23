@@ -6,6 +6,7 @@ import React from 'react'
 import {
   AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid,
 } from 'recharts'
+import { useTranslation } from 'react-i18next'
 import { useMetrics } from '../hooks/useMetrics'
 
 interface MetricChartProps {
@@ -25,11 +26,11 @@ const MetricChartSingle: React.FC<MetricChartProps> = ({ dataKey, label, color, 
         <span className="text-[11px] font-medium text-white/50 uppercase tracking-wider">{label}</span>
         {chartData.length > 0 && (
           <span className="text-sm font-bold" style={{ color }}>
-            {(chartData[chartData.length - 1] as any)?.[dataKey]?.toFixed(1) || '0'}{unit}
+            {Number((chartData[chartData.length - 1] as any)?.[dataKey] ?? 0).toFixed(dataKey === 'fps' ? 1 : 0)}{unit}
           </span>
         )}
       </div>
-      <div className="h-[80px]">
+      <div className="h-[64px]">
         <ResponsiveContainer width="100%" height="100%">
           <AreaChart data={chartData} margin={{ top: 0, right: 0, left: 0, bottom: 0 }}>
             <defs>
@@ -50,7 +51,7 @@ const MetricChartSingle: React.FC<MetricChartProps> = ({ dataKey, label, color, 
                 color: '#fff',
               }}
               labelStyle={{ display: 'none' }}
-              formatter={(value: number) => [`${value.toFixed(1)}${unit}`, label]}
+              formatter={(value: number) => [`${Number(value).toFixed(1)}${unit}`, label]}
             />
             <Area
               type="monotone"
@@ -69,31 +70,32 @@ const MetricChartSingle: React.FC<MetricChartProps> = ({ dataKey, label, color, 
 }
 
 export const MetricCharts: React.FC = () => {
+  const { t } = useTranslation()
   return (
     <div className="flex flex-col gap-3">
       <MetricChartSingle
         dataKey="fps"
-        label="FPS"
+        label={t('metrics.fps')}
         color="#10b981"
         gradientId="grad-fps"
         unit=""
       />
       <MetricChartSingle
         dataKey="latency"
-        label="Latency"
+        label={t('metrics.latency')}
         color="#f59e0b"
         gradientId="grad-latency"
         unit="ms"
       />
       <MetricChartSingle
         dataKey="detections"
-        label="Detections"
+        label={t('metrics.detections')}
         color="#6366f1"
         gradientId="grad-det"
       />
       <MetricChartSingle
         dataKey="tracks"
-        label="Active Tracks"
+        label={t('metrics.tracks')}
         color="#ec4899"
         gradientId="grad-trk"
       />
